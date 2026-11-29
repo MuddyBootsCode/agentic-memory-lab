@@ -118,7 +118,8 @@ no name, path, ticket, prompt or transcript text. Only ``--sample N`` writes
 transcript text, to ``sample-<date>.md`` in the ignored results folder: up to N
 delivered notices of each kind from the last 7 days, chosen with
 ``random.Random(<ISO year>-W<ISO week>)``, so every run in one week picks the
-same ones.
+same ones. The out folder gets a ``.gitignore`` holding ``*`` when it has none,
+so nothing written there is tracked, wherever the folder is.
 """
 
 from __future__ import annotations
@@ -912,7 +913,11 @@ def main(argv=None, now=None) -> int:
     res = measure(db, args.projects, now)
     print(render(res, now))
     os.makedirs(args.out, exist_ok=True)
-    path = os.path.join(args.out, f"measure-{_utc(now, '%Y%m%dT%H%M%SZ')}.json")
+    ignore = os.path.join(args.out, ".gitignore")
+    if not os.path.exists(ignore):
+        with open(ignore, "w", encoding="utf-8") as fh:
+            fh.write("*\n")
+    path =os.path.join(args.out, f"measure-{_utc(now, '%Y%m%dT%H%M%SZ')}.json")
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(results(res, now), fh, indent=1, sort_keys=True)
     print(f"\nResults file: {path}")

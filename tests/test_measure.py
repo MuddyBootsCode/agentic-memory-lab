@@ -671,6 +671,23 @@ class TestTableAndCommandLine:
         assert measure.parse_args([]).out == os.path.join(os.path.dirname(os.path.dirname(__file__)), "experiments",
                                                           "measure", "results")
 
+    def test_nothing_written_to_the_out_folder_is_tracked_wherever_it_is(self, db, alpha, beta, projects, repo,
+                                                                        capsys):
+        """An out folder inside a repo gets a .gitignore holding ``*``. One that
+        has its own .gitignore keeps it."""
+        three_notices(db, alpha, beta, projects)
+        out = repo / "anywhere"
+        code, _out = cli(capsys, "--db", db, "--projects", str(projects), "--out", str(out))
+        status = subprocess.run(["git", "-C", str(repo), "status", "--porcelain", "--untracked-files=all", "--",
+                                 "anywhere"], capture_output=True, text=True, env=GIT_ENV, check=True).stdout
+        assert code == 0 and list(out.glob("measure-*.json")) and status == ""
+        assert (out / ".gitignore").read_text() == "*\n"
+        own = repo / "own"
+        own.mkdir()
+        (own / ".gitignore").write_text("*.json\n")
+        cli(capsys, "--db", db, "--projects", str(projects), "--out", str(own))
+        assert (own / ".gitignore").read_text() == "*.json\n"
+
 
 DAY = 24 * HOUR
 
