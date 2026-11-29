@@ -345,14 +345,20 @@ def _holders(con, call: Call, rid: int, text: str, bases: list, ts: float, momen
             for r in rows:
                 who.setdefault(r[1], set()).add(t)
     for repo_k, _name, named_in, rel in files:
+        # D25: a session in another repo is named only for a ticket, so a file
+        # holder must work in this repo or have touched its files, as the roster
+        # counts it. A session outside any repo has no other repo to keep apart.
         rows = con.execute(
             "SELECT a.id, a.session_id, s.ts_end, s.status,"
             " (SELECT w.key FROM link w WHERE w.record_id = a.id AND w.type = 'worktree')"
             " FROM link l JOIN record a ON a.id = l.record_id"
             " JOIN record s ON s.kind = 'session' AND s.session_id = a.session_id"
             " WHERE l.type = 'file' AND l.key = ? AND a.kind = 'activity' AND a.action = 'edit'"
-            " AND a.session_id != ? AND s.ts_end >= ? AND s.status != 'ended' ORDER BY a.ts DESC, a.id DESC",
-            (rules.file_key(repo_k, rel), call.sid, ts - WINDOW_S)).fetchall()
+            " AND a.session_id != ? AND s.ts_end >= ? AND s.status != 'ended'"
+            " AND (? IS NULL OR EXISTS (SELECT 1 FROM link x WHERE x.record_id = s.id"
+            " AND x.type IN ('repo', 'touched_repo') AND x.key = ?))"
+            " ORDER BY a.ts DESC, a.id DESC",
+            (rules.file_key(repo_k, rel), call.sid, ts - WINDOW_S, repo_key, repo_key)).fetchall()
         latest: dict = {}
         for aid, other, seen, status, theirs in rows:
             # D24 compares the worktree the named file was found in with the worktree of the other edit.

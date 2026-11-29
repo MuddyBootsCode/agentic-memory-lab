@@ -495,6 +495,18 @@ class TestWouldDeliver:
             {"worktree": "other", "seen_min": 2, "tickets": ["ABC-101"], "repo": "other",
              "branch": "abc-101-elsewhere"}]}
 
+    def test_a_file_holder_in_another_repo_is_not_named(self, db, repo, tmp_path):
+        """D25: a session in another repo is named only for a ticket the prompt
+        names, even when the prompt gives the path of a file in that repo."""
+        other = tmp_path / "other"
+        git("init", "-q", "-b", "main", str(other))
+        (other / "lib.py").write_text("x = 1\n")
+        start(db, "h", other, T)
+        edit(db, "h", other, T + MIN, other / "lib.py", "t1")
+        start(db, "s2", wt(repo, "b"), T + 2 * MIN)
+        fire(db, "UserPromptSubmit", "s2", wt(repo, "b"), T + 3 * MIN, prompt=f"Compare with {other / 'lib.py'}")
+        assert delivered(db, "first_prompt") == []
+
     def test_a_brief_read_with_a_shell_command_is_still_looked_up(self, db, repo):
         """The lookup does not depend on how the worker reads its brief."""
         a = wt(repo, "a")
