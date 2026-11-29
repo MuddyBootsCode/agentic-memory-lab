@@ -6,7 +6,9 @@ It reads the hook payload on stdin, writes records to the store and always
 exits 0, so it can neither fail nor block a tool call. It prints nothing unless
 a notice's switch is on in the ``config.json`` beside the store (MUD-865 D26)
 and there is something to say. It then prints one JSON object that hands Claude
-Code the notice as additional context. Run it with ``python3 -I -S <path>/hook.py [--db PATH]``: ``-I``
+Code the notice as additional context, flushes it, and only then logs the
+notice as delivered (``observe.confirm``). A write that fails logs nothing and
+prints nothing more. Run it with ``python3 -I -S <path>/hook.py [--db PATH]``: ``-I``
 and ``-S`` keep site-packages and environment variables out of a process that
 starts on every tool call. The store is ``--db``, else ``$SWARM_MEMORY_DB``,
 else ``~/.local/share/swarm-memory/observe.sqlite3``.
@@ -26,16 +28,21 @@ def main(argv=None) -> int:
         sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         from swarm_memory import observe
 
-        out = observe.run(sys.stdin.read(), db_arg=db, t0=T0)
-        if out:
-            sys.stdout.write(out)
-    except BaseException as exc:  # noqa: BLE001 - observe.run counts its own errors; this is the package failing to load
+        delivery = observe.run(sys.stdin.read(), db_arg=db, t0=T0)
+        if delivery is not None:
+            sys.stdout.write(delivery.out)
+            sys.stdout.flush()
+            # A notice counts as delivered only once it was written and flushed (MUD-871).
+            observe.confirm(delivery)
+    except BaseException as exc:  # noqa: BLE001 - observe.run counts its own errors: this is the package failing to load or stdout failing
         _count_outside_store(db, exc)
     return 0
 
 
 def _count_outside_store(db, exc) -> None:
-    """Count an error that happened before the store code could, in the side file."""
+    """Count, in the side file, an error the store code could not: the package
+    failing to load, or stdout failing to take a notice. A notice whose write
+    failed logs no ``delivered`` row, so a same-file notice is offered again."""
     try:
         path = db or os.environ.get("SWARM_MEMORY_DB") or os.path.join(
             os.path.expanduser("~"), ".local", "share", "swarm-memory", "observe.sqlite3")

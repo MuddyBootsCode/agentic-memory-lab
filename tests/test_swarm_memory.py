@@ -63,9 +63,19 @@ def wt(repo, name):
     return repo / ".worktrees" / name
 
 
+def run_hook(db, payload, ts):
+    """One hook call as hook.py makes it: the call, then the confirm step for a
+    notice it offers. Returns the JSON the hook would print, or None."""
+    delivery = observe.run(json.dumps(payload), db_arg=db, ts=ts)
+    if delivery is None:
+        return None
+    observe.confirm(delivery)
+    return delivery.out
+
+
 def fire(db, event, sid, cwd, ts, **fields):
     payload = {"hook_event_name": event, "session_id": sid, "cwd": str(cwd), "transcript_path": "/dev/null", **fields}
-    observe.run(json.dumps(payload), db_arg=db, ts=ts)
+    run_hook(db, payload, ts)
 
 
 def start(db, sid, cwd, ts, source="startup"):
@@ -136,9 +146,10 @@ def switch_on(db, *names):
 
 
 def said(db, event, sid, cwd, ts, **fields):
-    """The notice text the hook hands back for this event, or None."""
+    """The notice text the hook hands back for this event, or None. Both steps
+    run, as in the hook: the call, then the confirm step."""
     payload = {"hook_event_name": event, "session_id": sid, "cwd": str(cwd), "transcript_path": "/dev/null", **fields}
-    out = observe.run(json.dumps(payload), db_arg=db, ts=ts)
+    out = run_hook(db, payload, ts)
     if out is None:
         return None
     body = json.loads(out)
@@ -964,7 +975,7 @@ class TestDelivery:
         edit(db, "s1", a, T, a / "src" / "app.py", "t1")
         assert said(db, "SessionStart", "s2", b, T + 4 * MIN, source="startup") == self.ROSTER
         assert sent(db) == [("s2", "session_start", [session_record(db, "s1")[0]], None, {"chars": len(self.ROSTER)})]
-        assert json.loads(q(db, "SELECT detail FROM event WHERE kind = 'observed' AND hook = 'SessionStart'")[0][0])["delivered"] == 1
+        assert json.loads(q(db, "SELECT detail FROM event WHERE kind = 'observed' AND hook = 'SessionStart'")[0][0])["offered"] == 1
 
     def test_holders_are_delivered_with_the_first_prompt_only(self, db, repo):
         a = wt(repo, "a")
@@ -1160,6 +1171,56 @@ class TestDelivery:
         printed = capsys.readouterr()
         assert printed.err == ""
         assert json.loads(printed.out) == {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": self.ROSTER}}
+        assert [m for _, m, _, _, _ in sent(db)] == ["session_start"]
+
+    def test_a_notice_whose_write_fails_is_not_logged_and_is_offered_again(self, db, repo, monkeypatch):
+        """Codex run 3: a notice counts as delivered only once the hook has
+        written and flushed it. A write that fails logs no delivered row."""
+        a, b = wt(repo, "a"), wt(repo, "b")
+        switch_on(db, "same_file")
+        edit(db, "s1", a, observe.time.time() - 2 * MIN, a / "src" / "app.py", "t1")
+
+        class Closed(io.StringIO):
+            def write(self, text):
+                raise OSError("stdout is closed")
+
+        def read(tuid, out):
+            payload = {"hook_event_name": "PostToolUse", "session_id": "s2", "cwd": str(b), "tool_name": "Read",
+                       "tool_input": {"file_path": str(b / "src" / "app.py")}, "tool_use_id": tuid, "tool_response": {}}
+            monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+            monkeypatch.setattr(sys, "stdout", out)
+            assert hook_entry.main(["--db", db]) == 0
+            return out
+
+        read("t2", Closed())
+        assert sent(db) == [] and len(delivered(db, "same_file")) == 1
+        printed = read("t3", io.StringIO()).getvalue()
+        assert json.loads(printed)["hookSpecificOutput"]["additionalContext"].startswith(
+            HEADER + "\nsrc/app.py was edited 2 min ago by another session in worktree a")
+        assert [m for _, m, _, _, _ in sent(db)] == ["same_file"]
+        assert read("t4", io.StringIO()).getvalue() == ""
+        with open(f"{db}.errors.log") as fh:
+            assert [ln.rstrip("\n").split("\t")[-1] for ln in fh] == ["OSError"]
+
+    def test_a_busy_store_at_confirm_logs_nothing_counts_a_skip_and_raises_nothing(self, db, repo):
+        """Codex run 3: the notice was written, the store is busy, so the
+        confirm step skips and counts it; the notice may be offered once more."""
+        a, b = wt(repo, "a"), wt(repo, "b")
+        switch_on(db, "same_file")
+        edit(db, "s1", a, T, a / "src" / "app.py", "t1")
+        payload = {"hook_event_name": "PostToolUse", "session_id": "s2", "cwd": str(b), "tool_name": "Read",
+                   "tool_input": {"file_path": str(b / "src" / "app.py")}, "tool_use_id": "t2", "tool_response": {}}
+        delivery = observe.run(json.dumps(payload), db_arg=db, ts=T + 2 * MIN)
+        holder = sqlite3.connect(db, isolation_level=None)
+        holder.execute("BEGIN IMMEDIATE")
+        try:
+            observe.confirm(delivery)
+        finally:
+            holder.execute("ROLLBACK")
+            holder.close()
+        assert sent(db) == []
+        with open(store.side_file(db, "skips")) as fh:
+            assert [ln.split("\t")[1] for ln in fh] == ["PostToolUse"]
 
 
 class TestSafety:

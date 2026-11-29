@@ -87,16 +87,24 @@ offered again at the next read or edit of the file, once D24 still holds,
 until it is delivered once. The roster and holders notices keep their moments
 and are not offered again. A notice is bounded by construction (``notice``)
 and is handed back whole or not at all: one hook call hands back at most 4,000
-characters, and a notice that does not fit is left out. Each delivered notice
-logs a ``delivered`` event with the moment, the dedupe key (same-file notices
-only), the length of the text, and the records of exactly the sessions its
-text lists: a session's own record when it is on a roster or holds a named
-ticket, its edits of the named files when it matched a file, and the other
-session's edit for a same-file notice. A session the text leaves out, past five
-or naming nothing, is not in it; the ``would_deliver`` row keeps every match.
-The text itself is not stored. A render that fails delivers nothing, logs a
-``hook_error`` with the exception's type, and keeps everything the call
-observed.
+characters, and a notice that does not fit is left out.
+
+A notice counts as delivered only once the hook has written and flushed it.
+``run`` returns a ``Delivery``: the JSON to print and what to log. The hook
+prints and flushes it, then ``confirm`` logs one ``delivered`` event per notice
+in a second short transaction. A write that fails logs nothing, so a same-file
+notice is offered again. A busy store at confirm is a skip counted in the side
+file: the notice was written but not logged, so a same-file notice may be
+offered once more. The ``observed`` row counts what the call ``offered``, not
+what was delivered. A ``delivered`` event holds the moment, the dedupe key
+(same-file notices only), the length of the text, and the records of exactly
+the sessions its text lists: a session's own record when it is on a roster or
+holds a named ticket, its edits of the named files when it matched a file, and
+the other session's edit for a same-file notice. A session the text leaves
+out, past five or naming nothing, is not in it; the ``would_deliver`` row
+keeps every match. The text itself is not stored. A render that fails offers
+nothing, logs a ``hook_error`` with the exception's type, and keeps everything
+the call observed.
 
 Never stored: anything from shell command text, prompt text or tool output.
 The store keeps the repo-relative paths of files that exist, tickets with a
@@ -128,10 +136,11 @@ DELIVER_HOOKS = ("SessionStart", "UserPromptSubmit", "PostToolUse")
 SWITCH = {"session_start": "roster", "first_prompt": "holders", "brief_file": "holders", "same_file": "same_file"}
 
 
-def run(raw: str, db_arg: str | None = None, t0: float | None = None, ts: float | None = None) -> str | None:
+def run(raw: str, db_arg: str | None = None, t0: float | None = None, ts: float | None = None) -> Delivery | None:
     """The hook body. Never raises. A busy store is a skip, counted in a side
     file. Any other exception is a ``hook_error`` event, or a line in a side file
-    when the store itself is what failed. ``ts`` overrides the clock in tests."""
+    when the store itself is what failed. ``ts`` overrides the clock in tests.
+    Returns the notice to print and confirm, or None."""
     t0 = time.perf_counter() if t0 is None else t0
     path = store.db_path(db_arg)
     ts = time.time() if ts is None else ts
@@ -144,12 +153,12 @@ def run(raw: str, db_arg: str | None = None, t0: float | None = None, ts: float 
         session_id = payload.get("session_id")
         con = store.connect(path)
         try:
-            text = handle(con, payload, ts, t0, store.ticket_keys(path), db=path)
+            delivery = handle(con, payload, ts, t0, store.ticket_keys(path), db=path)
             if hook in PURGE_HOOKS:
                 store.purge_freed_text(con)
         finally:
             con.close()
-        return output(hook, text)
+        return delivery
     except store.Busy:
         _side(path, "skips", ts, hook, session_id, "busy")
     except Exception as exc:
@@ -206,6 +215,43 @@ def output(hook, text) -> str | None:
     return json.dumps({"hookSpecificOutput": {"hookEventName": hook, "additionalContext": text}})
 
 
+class Delivery:
+    """The notices one hook call offers: ``out``, the JSON the hook prints, and
+    what ``confirm`` logs once the hook has written and flushed it."""
+
+    def __init__(self, call: Call, ts: float, out: str, chars: int, kept: list):
+        self.out = out
+        self.db, self.ts, self.chars, self.kept = call.db, ts, chars, kept
+        self.hook, self.session_id, self.agent_id, self.tool = call.hook, call.sid, call.agent_id, call.tool
+
+
+def confirm(delivery: Delivery) -> None:
+    """Log the ``delivered`` rows of a notice the hook has written and flushed,
+    in a second short transaction. Never raises. A busy store is a skip counted
+    in the side file: the notice was written but is not logged as delivered, so
+    a same-file notice may be offered once more at a later read or edit."""
+    try:
+        con = store.connect(delivery.db)
+        try:
+            store.begin(con)
+            try:
+                for moment, records, key in delivery.kept:
+                    # The text itself is not stored: its length, and which records it named.
+                    store.log_event(con, "delivered", delivery.ts, hook=delivery.hook, session_id=delivery.session_id,
+                                    agent_id=delivery.agent_id, tool=delivery.tool, moment=moment, records=records,
+                                    dedupe=f"delivered|{key}" if key else None, detail={"chars": delivery.chars})
+                con.execute("COMMIT")
+            except BaseException:
+                con.execute("ROLLBACK")
+                raise
+        finally:
+            con.close()
+    except store.Busy:
+        _side(delivery.db, "skips", delivery.ts, delivery.hook, delivery.session_id, "busy")
+    except Exception as exc:
+        _record_error(delivery.db, delivery.ts, delivery.hook, delivery.session_id, exc)
+
+
 class Call:
     """The parts of a hook payload the handlers read."""
 
@@ -237,7 +283,7 @@ class Call:
         return self._switches
 
 
-def handle(con, payload: dict, ts: float, t0: float, keys=(), db: str = "") -> str | None:
+def handle(con, payload: dict, ts: float, t0: float, keys=(), db: str = "") -> Delivery | None:
     call = Call(payload, keys, db)
     if call.hook not in HOOKS or not isinstance(call.sid, str) or not call.sid:
         return None
@@ -259,18 +305,15 @@ def handle(con, payload: dict, ts: float, t0: float, keys=(), db: str = "") -> s
                 # A notice must never cost the observation: say nothing, count the error, keep the records.
                 store.log_event(con, "hook_error", ts, hook=call.hook, session_id=call.sid,
                                 detail={"type": rules.bare_name(type(exc).__name__)})
-        for moment, records, key in kept:
-            # The text itself is not stored: its length, and which records it named.
-            store.log_event(con, "delivered", ts, hook=call.hook, session_id=call.sid, agent_id=call.agent_id,
-                            tool=call.tool, moment=moment, records=records,
-                            dedupe=f"delivered|{key}" if key else None, detail={"chars": len(text)})
-        if kept:
-            detail["delivered"] = len(kept)
+        out = output(call.hook, text) if kept else None
+        if out:
+            # Offered, not yet delivered: confirm() logs the delivery once the hook has written it.
+            detail["offered"] = len(kept)
         store.log_event(con, "observed", ts, hook=call.hook, session_id=call.sid, agent_id=call.agent_id,
                         tool=call.tool, dedupe=call.dedupe, ms=(time.perf_counter() - t0) * 1000,
                         detail={k: v for k, v in detail.items() if v} or None)
         con.execute("COMMIT")
-        return text
+        return Delivery(call, ts, out, len(text), kept) if out else None
     except BaseException:
         con.execute("ROLLBACK")
         raise
