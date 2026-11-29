@@ -51,6 +51,7 @@ agent is judged by ``observe._counts_as_other``, one rule and not a copy.
 
 from __future__ import annotations
 
+import argparse
 import bisect
 import collections
 import json
@@ -60,6 +61,8 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import time
+from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
@@ -67,7 +70,7 @@ sys.path.insert(0, os.path.join(ROOT, "src"))
 sys.path.insert(0, os.path.join(ROOT, "experiments", "replay"))
 
 import replay  # noqa: E402
-from swarm_memory import observe, rules  # noqa: E402
+from swarm_memory import observe, rules, store  # noqa: E402
 from swarm_memory.observe import BRIEF_FILES, FILES_SHOWN, SHOWN_LIMIT, WINDOW_S  # noqa: E402
 
 KINDS = ("roster", "holders", "same_file")
@@ -125,8 +128,9 @@ class Notice:
 
 
 class Result:
-    def __init__(self, notices, rules_live, switch_on, check):
+    def __init__(self, notices, rules_live, switch_on, check, span):
         self.notices, self.rules_live, self.switch_on, self.check = notices, rules_live, switch_on, check
+        self.span = span  # (first, last, count) of the store's observed hook calls
 
 
 # ---------------------------------------------------------------- the store, read from a copy
@@ -655,8 +659,110 @@ def measure(db: str, projects: str, now: float) -> Result:
     read_windows(st, notices, projects)
     for n in notices:
         judge(st, n, now)
-    return Result(notices, rules_live, switch_on, recompute_check(st, rules_live))
+    calls = [e[1] for e in st.events if e[2] == "observed"]
+    span = (min(calls), max(calls), len(calls)) if calls else (None, None, 0)
+    return Result(notices, rules_live, switch_on, recompute_check(st, rules_live), span)
 
 
-if __name__ == "__main__":  # pragma: no cover - the command line comes with Task 5
-    raise SystemExit(0)
+# ---------------------------------------------------------------- the table, the results file, the command line
+
+PERIODS = (("before, recomputed", "before", "recomputed"), ("before, logged", "before", "logged"),
+           ("before, all", "before", None), ("after", "after", None))
+HEADINGS = ("Notice", "Period", "Notices", "Subagent", "No transcript", "No turn", "Pending", "Measured", "Mention",
+            "Action possible", "Action", "Reaction", "Reaction as first written")
+
+
+def _utc(ts, fmt="%Y-%m-%d %H:%M") -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).strftime(fmt)
+
+
+def _iso(ts):
+    return _utc(ts, "%Y-%m-%dT%H:%M:%SZ") if ts is not None else None
+
+
+def table_rows(res: Result) -> list:
+    out = []
+    for kind in KINDS:
+        for label, period, source in PERIODS:
+            group = [n for n in res.notices if n.kind == kind and n.period == period
+                     and (source is None or n.source == source)]
+            out.append((kind, label, count(group)))
+    return out
+
+
+def mentions_by_kind(res: Result) -> dict:
+    measured = [n for n in res.notices if n.status == "measured"]
+    return {k: (sum(k in n.mention for n in measured), sum(k in n.mention_first for n in measured)) for k in NAME_KINDS}
+
+
+def render(res: Result, now: float) -> str:
+    """The printed report: counts only."""
+    first, last, calls = res.span
+    span = f"Store: {_utc(first, '%Y-%m-%d')} to {_utc(last, '%Y-%m-%d')}, {calls:,} hook calls." if calls \
+        else "Store: no hook calls."
+    live = f" As-built rules logged since {_utc(res.rules_live)} UTC." if res.rules_live is not None \
+        else " As-built rules not logged yet."
+    since = ", ".join(f"{k} {_utc(res.switch_on[k]) + ' UTC' if res.switch_on[k] is not None else 'not yet'}"
+                      for k in KINDS)
+    lines = [f"Swarm-memory notice measurement, {_utc(now)} UTC", span + live, f"Delivered since: {since}.", "",
+             "| " + " | ".join(HEADINGS) + " |", "|" + "---|" * len(HEADINGS)]
+    for kind, label, c in table_rows(res):
+        lines.append("| " + " | ".join([kind, label] + [str(c[col]) for col in COLUMNS]) + " |")
+    lines += ["", "Mentions by kind of name (D28 / as first written): "
+              + ", ".join(f"{k} {a} / {b}" for k, (a, b) in mentions_by_kind(res).items())]
+    if res.rules_live is None:
+        lines.append("Recompute check: no as-built rows yet.")
+    else:
+        sf, ro = res.check["same_file"], res.check["roster"]
+        lines.append(f"Recompute check since {_utc(res.rules_live)} UTC: same_file logged {sf[0]}, recomputed {sf[1]},"
+                     f" both {sf[2]}. roster logged {ro[0]}, recomputed {ro[1]}, both {ro[2]}.")
+    return "\n".join(lines)
+
+
+def results(res: Result, now: float) -> dict:
+    """The results file: the printed counts, the times, the recompute check and
+    one row of flags per notice. No name, path, ticket, prompt or transcript text."""
+    first, last, calls = res.span
+    return {"measured_at": _iso(now), "store": {"first": _iso(first), "last": _iso(last), "hook_calls": calls},
+            "rules_live": _iso(res.rules_live), "switch_on": {k: _iso(v) for k, v in res.switch_on.items()},
+            "counts": [{"kind": k, "period": label, **c} for k, label, c in table_rows(res)],
+            "mentions_by_kind": {k: {"d28": a, "first_written": b} for k, (a, b) in mentions_by_kind(res).items()},
+            "recompute_check": {k: dict(zip(("logged", "recomputed", "both"), v)) for k, v in res.check.items()},
+            "notices": [{"kind": n.kind, "period": n.period, "source": n.source, "ts": n.ts, "session": n.session,
+                         "subagent": n.subagent, "window": n.window, "status": n.status,
+                         "mention": sorted(n.mention), "mention_first": sorted(n.mention_first),
+                         "possible": n.possible, "action": n.action, "action_first": n.action_first,
+                         "reaction": n.reaction, "reaction_first": n.reaction_first} for n in res.notices]}
+
+
+def parse_args(argv):
+    p = argparse.ArgumentParser(prog="measure.py", description="Count how often each swarm-memory notice was"
+                                " followed by a visible reaction, before and after delivery (MUD-872).")
+    p.add_argument("--db", help="the observe store (default: the live store)")
+    p.add_argument("--projects", default=os.path.join(os.path.expanduser("~"), ".claude", "projects"),
+                   help="the folder of session transcripts")
+    p.add_argument("--out", default=os.path.join(HERE, "results"), help="where the results go (ignored by git)")
+    p.add_argument("--sample", type=int, metavar="N",
+                   help="also write up to N delivered notices of each kind from the last 7 days for the hand reading")
+    return p.parse_args(argv)
+
+
+def main(argv=None, now=None) -> int:
+    args = parse_args(sys.argv[1:] if argv is None else argv)
+    now = time.time() if now is None else now
+    db = store.db_path(args.db)
+    if not os.path.exists(db):
+        print(f"No store at {db}.", file=sys.stderr)
+        return 2
+    res = measure(db, args.projects, now)
+    print(render(res, now))
+    os.makedirs(args.out, exist_ok=True)
+    path = os.path.join(args.out, f"measure-{_utc(now, '%Y%m%dT%H%M%SZ')}.json")
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(results(res, now), fh, indent=1, sort_keys=True)
+    print(f"\nResults file: {path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

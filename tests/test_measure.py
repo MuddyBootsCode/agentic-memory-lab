@@ -507,3 +507,81 @@ class TestActionsAndReaction:
         got = {n.session: (bool(n.mention), n.action, n.reaction, n.reaction_first, n.status)
                for n in pick(run(db, projects), kind="roster")}
         assert got == {"s2": (True, False, True, True, "measured"), "s3": (False, True, True, True, "measured")}
+
+
+SENTINEL = "SENTINEL-QX7V-NOT-TO-BE-SEEN"
+
+
+def three_notices(db, alpha, beta, projects, prompt_words="Fix ABC-101"):
+    """A roster at T+1 min that s2 mentions, a holders notice at T+2 min and a
+    same-file notice at T+3 min that it does neither for: it edits the file at T+5 min."""
+    edit(db, "s1", alpha, T, alpha / "src" / "app.py", "t1")
+    start(db, "s2", beta, T + MIN)
+    prompt(db, "s2", beta, T + 2 * MIN, prompt_words)
+    read(db, "s2", beta, T + 3 * MIN, beta / "src" / "app.py", "t2")
+    edit(db, "s2", beta, T + 5 * MIN, beta / "src" / "app.py", "t3")
+    transcript(projects, "s2", human("s2", T + MIN + 1, "go"), agent("s2", T + MIN + 5, said("alpha is here")),
+               human("s2", T + 2 * MIN, prompt_words), agent("s2", T + 2 * MIN + 5, said(f"ok {SENTINEL}")),
+               agent("s2", T + 3 * MIN + 5, said("done")))
+
+
+def cli(capsys, *argv, now=LATER):
+    code = measure.main(list(argv), now=now)
+    return code, capsys.readouterr().out
+
+
+class TestTableAndCommandLine:
+    def test_the_table_has_four_rows_per_kind_and_exact_counts(self, db, alpha, beta, projects, tmp_path, capsys):
+        three_notices(db, alpha, beta, projects)
+        code, out = cli(capsys, "--db", db, "--projects", str(projects), "--out", str(tmp_path / "out"))
+        rows = [line for line in out.splitlines() if line.startswith("| ") and not line.startswith("| Notice")]
+        assert code == 0 and [r.split(" | ")[:2] for r in rows] == [
+            [f"| {kind}", period] for kind in ("roster", "holders", "same_file")
+            for period in ("before, recomputed", "before, logged", "before, all", "after")]
+        table = {tuple(r.strip("| ").split(" | ")[:2]): r.strip("| ").split(" | ")[2:] for r in rows}
+        assert table[("roster", "before, logged")] == "1 0 0 0 0 1 1 1 0 1 1".split()
+        assert table[("holders", "before, logged")] == "1 0 0 0 0 1 0 1 0 0 0".split()
+        assert table[("same_file", "before, logged")] == "1 0 0 0 0 1 0 1 0 0 0".split()
+        assert table[("roster", "before, all")] == table[("roster", "before, logged")]
+        assert table[("same_file", "after")] == ["0"] * 11
+
+    def test_no_transcript_or_prompt_text_and_no_name_reaches_the_output(self, db, alpha, beta, projects, tmp_path,
+                                                                        capsys):
+        three_notices(db, alpha, beta, projects, prompt_words=f"Fix ABC-101 {SENTINEL}")
+        code, out = cli(capsys, "--db", db, "--projects", str(projects), "--out", str(tmp_path / "out"))
+        (results,) = (tmp_path / "out").glob("measure-*.json")
+        saved = results.read_text()
+        assert code == 0 and SENTINEL not in out and SENTINEL not in saved
+        assert len(json.loads(saved)["notices"]) == 3
+        for name in ("alpha", "beta", "proj", "agent/abc-101-alpha", "ABC-101", "src/app.py", str(tmp_path)):
+            assert name not in saved, name
+
+    def test_the_store_is_not_changed_and_a_held_write_lock_does_not_stop_a_run(self, db, alpha, beta, projects,
+                                                                               tmp_path, capsys):
+        three_notices(db, alpha, beta, projects)
+        holder = sqlite3.connect(db, isolation_level=None)
+        holder.execute("BEGIN IMMEDIATE")
+        try:
+            before = {s: open(db + s, "rb").read() for s in ("", "-wal") if os.path.exists(db + s)}
+            code, out = cli(capsys, "--db", db, "--projects", str(projects), "--out", str(tmp_path / "out"))
+            after = {s: open(db + s, "rb").read() for s in ("", "-wal") if os.path.exists(db + s)}
+        finally:
+            holder.execute("ROLLBACK")
+            holder.close()
+        assert code == 0 and "| roster | before, logged | 1 |" in out
+        assert after == before
+
+    def test_a_store_with_no_rows_prints_zeros_and_exits_0(self, db, projects, tmp_path, capsys):
+        store.connect(db).close()
+        code, out = cli(capsys, "--db", db, "--projects", str(projects), "--out", str(tmp_path / "out"))
+        rows = [line for line in out.splitlines() if line.startswith("| ") and not line.startswith("| Notice")]
+        assert code == 0 and len(rows) == 12 and all(r.strip("| ").split(" | ")[2:] == ["0"] * 11 for r in rows)
+
+    def test_the_paths_are_honoured_and_the_default_out_is_the_ignored_results_folder(self, db, alpha, beta,
+                                                                                     projects, tmp_path, capsys):
+        three_notices(db, alpha, beta, projects)
+        code, out = cli(capsys, "--db", db, "--projects", str(projects), "--out", str(tmp_path / "elsewhere"))
+        saved = json.loads(next((tmp_path / "elsewhere").glob("measure-*.json")).read_text())
+        assert code == 0 and {n["window"] for n in saved["notices"]} == {"read"}
+        assert measure.parse_args([]).out == os.path.join(os.path.dirname(os.path.dirname(__file__)), "experiments",
+                                                          "measure", "results")
