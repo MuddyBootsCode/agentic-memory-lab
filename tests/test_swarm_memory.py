@@ -129,6 +129,30 @@ def delivered(db, moment=None):
     return [(s, m, json.loads(r), json.loads(d) if d else None) for s, m, r, d in rows]
 
 
+def switch_on(db, *names):
+    """Turn notices on in the config beside the store, keeping the ticket prefix."""
+    with open(os.path.join(os.path.dirname(db), "config.json"), "w") as fh:
+        json.dump({"ticket_keys": ["ABC"], "deliver": {n: True for n in names}}, fh)
+
+
+def said(db, event, sid, cwd, ts, **fields):
+    """The notice text the hook hands back for this event, or None."""
+    payload = {"hook_event_name": event, "session_id": sid, "cwd": str(cwd), "transcript_path": "/dev/null", **fields}
+    out = observe.run(json.dumps(payload), db_arg=db, ts=ts)
+    if out is None:
+        return None
+    body = json.loads(out)
+    text = body["hookSpecificOutput"]["additionalContext"]
+    assert body == {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}
+    return text
+
+
+def sent(db):
+    """The delivered events: moment, records, dedupe key and detail."""
+    rows = q(db, "SELECT session_id, moment, records, dedupe, detail FROM event WHERE kind = 'delivered' ORDER BY id")
+    return [(s, m, json.loads(r) if r else None, k, json.loads(d) if d else None) for s, m, r, k, d in rows]
+
+
 class TestLocate:
     def test_the_main_checkout_and_its_worktrees_share_one_repo_key(self, repo):
         keys = {rules.locate(str(p / "src" / "app.py"))[0] for p in (repo, wt(repo, "a"), wt(repo, "b"))}
@@ -866,6 +890,110 @@ class TestNotice:
         text = notice.assemble(body)
         assert len(text) <= 1200 and text.startswith(HEADER + "\nintro:\n")
         assert all(line == "- worktree " + "w" * 100 for line in text.split("\n")[2:])
+
+
+class TestDelivery:
+    """MUD-865 Slice 2: a notice is handed back only when its switch is on."""
+
+    ROSTER = (HEADER + "\nOther sessions active in this repo in the last 60 minutes:\n"
+              "- worktree a, branch agent/abc-101-a, ticket ABC-101, seen 4 min ago, edited: src/app.py")
+
+    def test_nothing_is_delivered_while_the_switches_are_off(self, db, repo):
+        a, b = wt(repo, "a"), wt(repo, "b")
+        edit(db, "s1", a, T, a / "src" / "app.py", "t1")
+        assert said(db, "SessionStart", "s2", b, T + 4 * MIN, source="startup") is None
+        assert said(db, "UserPromptSubmit", "s2", b, T + 5 * MIN, prompt="Fix ABC-101 in src/app.py") is None
+        assert said(db, "PostToolUse", "s2", b, T + 6 * MIN, tool_name="Read", tool_use_id="t2",
+                    tool_input={"file_path": str(b / "src" / "app.py")}, tool_response={}) is None
+        assert [m for _, m, _, _ in delivered(db)] == ["session_start", "first_prompt", "same_file"]
+        assert sent(db) == []
+
+    def test_the_roster_is_delivered_at_session_start(self, db, repo):
+        a, b = wt(repo, "a"), wt(repo, "b")
+        switch_on(db, "roster")
+        edit(db, "s1", a, T, a / "src" / "app.py", "t1")
+        assert said(db, "SessionStart", "s2", b, T + 4 * MIN, source="startup") == self.ROSTER
+        assert sent(db) == [("s2", "session_start", [session_record(db, "s1")[0]], None, {"chars": len(self.ROSTER)})]
+        assert json.loads(q(db, "SELECT detail FROM event WHERE kind = 'observed' AND hook = 'SessionStart'")[0][0])["delivered"] == 1
+
+    def test_holders_are_delivered_with_the_first_prompt_only(self, db, repo):
+        a = wt(repo, "a")
+        switch_on(db, "holders")
+        start(db, "s1", a, T)
+        edit(db, "s1", a, T + MIN, a / "src" / "app.py", "t1")
+        start(db, "s2", repo, T + 2 * MIN)
+        text = said(db, "UserPromptSubmit", "s2", repo, T + 3 * MIN, prompt="Pick up ABC-101 and fix src/app.py")
+        assert text == (HEADER + "\nOther sessions are working on what your prompt names (ticket ABC-101, file src/app.py):\n"
+                        "- worktree a, branch agent/abc-101-a, ticket ABC-101, seen 2 min ago, edited: src/app.py")
+        assert said(db, "UserPromptSubmit", "s2", repo, T + 4 * MIN, prompt="Again: ABC-101") is None
+        assert [m for _, m, _, _, _ in sent(db)] == ["first_prompt"]
+
+    def test_a_workers_brief_is_delivered_with_its_first_prompt(self, db, repo):
+        a = wt(repo, "a")
+        switch_on(db, "holders")
+        start(db, "s1", a, T)
+        edit(db, "s1", a, T + MIN, a / "src" / "app.py", "t1")
+        (repo / "SWARM_BRIEF.md").write_text("Slice 2 of ABC-101.\nChange src/app.py only.\n")
+        start(db, "w1", repo, T + 2 * MIN)
+        text = said(db, "UserPromptSubmit", "w1", repo, T + 2 * MIN,
+                    prompt="Read ./SWARM_BRIEF.md in this directory and follow it exactly.")
+        assert text == (HEADER + "\nOther sessions are working on what your brief names (ticket ABC-101, file src/app.py):\n"
+                        "- worktree a, branch agent/abc-101-a, ticket ABC-101, seen 1 min ago, edited: src/app.py")
+
+    def test_the_same_file_notice_is_delivered_once_with_the_tool_result(self, db, repo):
+        a, b = wt(repo, "a"), wt(repo, "b")
+        switch_on(db, "same_file")
+        edit(db, "s1", a, T, a / "src" / "app.py", "t1")
+        read = {"tool_name": "Read", "tool_input": {"file_path": str(b / "src" / "app.py")}, "tool_response": {}}
+        text = said(db, "PostToolUse", "s2", b, T + 2 * MIN, tool_use_id="t2", **read)
+        assert text == HEADER + "\nsrc/app.py was edited 2 min ago by another session in worktree a (branch agent/abc-101-a, ticket ABC-101)."
+        assert said(db, "PostToolUse", "s2", b, T + 3 * MIN, tool_use_id="t3", **read) is None
+        (row,) = sent(db)
+        assert row[1] == "same_file" and row[3].startswith("delivered|same_file|s2|") and row[3].endswith("|s1")
+
+    def test_only_the_notice_that_is_switched_on_is_delivered(self, db, repo):
+        a, b = wt(repo, "a"), wt(repo, "b")
+        switch_on(db, "roster")
+        edit(db, "s1", a, T, a / "src" / "app.py", "t1")
+        assert said(db, "SessionStart", "s2", b, T + 4 * MIN, source="startup") == self.ROSTER
+        assert said(db, "UserPromptSubmit", "s2", b, T + 5 * MIN, prompt="Fix ABC-101 in src/app.py") is None
+        assert said(db, "PostToolUse", "s2", b, T + 6 * MIN, tool_name="Read", tool_use_id="t2",
+                    tool_input={"file_path": str(b / "src" / "app.py")}, tool_response={}) is None
+        assert [m for _, m, _, _, _ in sent(db)] == ["session_start"]
+
+    def test_a_roster_with_nothing_to_name_is_not_delivered(self, db, repo, monkeypatch):
+        """The row is still logged, but an agent is told nothing."""
+        b = wt(repo, "b")
+        switch_on(db, "roster")
+        start(db, "s1", wt(repo, "a"), T)
+        monkeypatch.setattr(observe, "_shown", lambda *a, **k: {"seen_min": 0})
+        assert said(db, "SessionStart", "s2", b, T + MIN, source="startup") is None
+        assert len(delivered(db, "session_start")) == 1 and sent(db) == []
+
+    def test_a_failing_render_says_nothing_and_keeps_what_was_observed(self, db, repo, monkeypatch):
+        a, b = wt(repo, "a"), wt(repo, "b")
+        switch_on(db, "same_file")
+        edit(db, "s1", a, T, a / "src" / "app.py", "t1")
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("render failed with a path /private/x")
+        monkeypatch.setattr(observe.notice, "lines", boom)
+        assert said(db, "PostToolUse", "s2", b, T + 2 * MIN, tool_name="Read", tool_use_id="t2",
+                    tool_input={"file_path": str(b / "src" / "app.py")}, tool_response={}) is None
+        assert q(db, "SELECT count(*) FROM record WHERE kind = 'activity' AND tool_use_id = 't2'") == [(1,)]
+        assert q(db, "SELECT detail FROM event WHERE kind = 'hook_error'") == [('{"type":"RuntimeError"}',)]
+        assert len(delivered(db, "same_file")) == 1 and sent(db) == []
+
+    def test_the_hook_prints_the_notice_as_json_and_exits_0(self, db, repo, monkeypatch, capsys):
+        a, b = wt(repo, "a"), wt(repo, "b")
+        switch_on(db, "roster")
+        edit(db, "s1", a, observe.time.time() - 4 * MIN, a / "src" / "app.py", "t1")
+        payload = {"hook_event_name": "SessionStart", "session_id": "s2", "cwd": str(b), "source": "startup"}
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+        assert hook_entry.main(["--db", db]) == 0
+        printed = capsys.readouterr()
+        assert printed.err == ""
+        assert json.loads(printed.out) == {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": self.ROSTER}}
 
 
 class TestSafety:

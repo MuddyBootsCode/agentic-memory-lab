@@ -24,7 +24,9 @@ def main(argv=None) -> int:
         sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         from swarm_memory import observe
 
-        observe.run(sys.stdin.read(), db_arg=db, t0=T0)
+        out = observe.run(sys.stdin.read(), db_arg=db, t0=T0)
+        if out:
+            sys.stdout.write(out)
     except BaseException as exc:  # noqa: BLE001 - observe.run counts its own errors; this is the package failing to load
         _count_outside_store(db, exc)
     return 0

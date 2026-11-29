@@ -81,7 +81,7 @@ import json
 import os
 import time
 
-from swarm_memory import rules, store
+from swarm_memory import notice, rules, store
 
 WINDOW_S = 60 * 60
 ACTIVE_S = 5 * 60  # D24: a session in the same worktree counts while it was seen this recently
@@ -94,9 +94,13 @@ TOOL_HOOKS = ("PostToolUse", "PostToolUseFailure")
 # A store whose rows a migration rewrote is rewritten on a session hook, so the
 # rewrite never delays a tool call; when the store is busy a later one retries.
 PURGE_HOOKS = ("SessionStart", "SessionEnd")
+# The hooks whose output Claude Code reads as additional context (MUD-477 probe).
+DELIVER_HOOKS = ("SessionStart", "UserPromptSubmit", "PostToolUse")
+# The switch that turns each would-deliver moment into a delivered notice (MUD-865 D26).
+SWITCH = {"session_start": "roster", "first_prompt": "holders", "brief_file": "holders", "same_file": "same_file"}
 
 
-def run(raw: str, db_arg: str | None = None, t0: float | None = None, ts: float | None = None) -> None:
+def run(raw: str, db_arg: str | None = None, t0: float | None = None, ts: float | None = None) -> str | None:
     """The hook body. Never raises. A busy store is a skip, counted in a side
     file. Any other exception is a ``hook_error`` event, or a line in a side file
     when the store itself is what failed. ``ts`` overrides the clock in tests."""
@@ -112,15 +116,17 @@ def run(raw: str, db_arg: str | None = None, t0: float | None = None, ts: float 
         session_id = payload.get("session_id")
         con = store.connect(path)
         try:
-            handle(con, payload, ts, t0, store.ticket_keys(path), db=path)
+            text = handle(con, payload, ts, t0, store.ticket_keys(path), db=path)
             if hook in PURGE_HOOKS:
                 store.purge_freed_text(con)
         finally:
             con.close()
+        return output(hook, text)
     except store.Busy:
         _side(path, "skips", ts, hook, session_id, "busy")
     except Exception as exc:
         _record_error(path, ts, hook, session_id, exc)
+    return None
 
 
 def _side(path, name, ts, hook, session_id, what) -> None:
@@ -146,6 +152,29 @@ def _record_error(path, ts, hook, session_id, exc) -> None:
         _side(path, "errors", ts, hook, session_id if isinstance(session_id, str) else None, detail["type"])
 
 
+def _render(call: Call) -> tuple[str | None, list]:
+    """The text of the notices this call logged whose switch is on, and those
+    notices. Pure apart from reading the switches."""
+    on = store.deliver(call.db) if call.db else frozenset()
+    kept, body = [], []
+    for moment, detail, records, key in call.notices:
+        if SWITCH.get(moment) not in on:
+            continue
+        part = notice.lines(moment, detail)
+        if part:
+            kept.append((moment, records, key))
+            body += part
+    text = notice.assemble(body)
+    return (text, kept) if text else (None, [])
+
+
+def output(hook, text) -> str | None:
+    """What the hook prints: the JSON that hands Claude Code a notice as additional context."""
+    if not text or hook not in DELIVER_HOOKS:
+        return None
+    return json.dumps({"hookSpecificOutput": {"hookEventName": hook, "additionalContext": text}})
+
+
 class Call:
     """The parts of a hook payload the handlers read."""
 
@@ -166,12 +195,13 @@ class Call:
         tuid = payload.get("tool_use_id")
         self.tool_use_id = tuid if isinstance(tuid, str) and tuid else None
         self.dedupe = None
+        self.notices: list = []  # (moment, detail, records, dedupe key) of each would_deliver row this call logged
 
 
-def handle(con, payload: dict, ts: float, t0: float, keys=(), db: str = "") -> None:
+def handle(con, payload: dict, ts: float, t0: float, keys=(), db: str = "") -> str | None:
     call = Call(payload, keys, db)
     if call.hook not in HOOKS or not isinstance(call.sid, str) or not call.sid:
-        return
+        return None
     store.begin(con)
     try:
         call_key = f"call|{call.sid}|{call.tool_use_id}" if call.tool_use_id and call.hook in TOOL_HOOKS else None
@@ -182,10 +212,26 @@ def handle(con, payload: dict, ts: float, t0: float, keys=(), db: str = "") -> N
             call.dedupe = call.dedupe or call_key
             session = _ensure_session(con, call, ts)
             detail = _HANDLERS[call.hook](con, call, session, ts)
+        text, kept = None, []
+        if call.notices:
+            try:
+                text, kept = _render(call)
+            except Exception as exc:
+                # A notice must never cost the observation: say nothing, count the error, keep the records.
+                store.log_event(con, "hook_error", ts, hook=call.hook, session_id=call.sid,
+                                detail={"type": rules.bare_name(type(exc).__name__)})
+        for moment, records, key in kept:
+            # The text itself is not stored: its length, and which records it named.
+            store.log_event(con, "delivered", ts, hook=call.hook, session_id=call.sid, agent_id=call.agent_id,
+                            tool=call.tool, moment=moment, records=records,
+                            dedupe=f"delivered|{key}" if key else None, detail={"chars": len(text)})
+        if kept:
+            detail["delivered"] = len(kept)
         store.log_event(con, "observed", ts, hook=call.hook, session_id=call.sid, agent_id=call.agent_id,
                         tool=call.tool, dedupe=call.dedupe, ms=(time.perf_counter() - t0) * 1000,
                         detail={k: v for k, v in detail.items() if v} or None)
         con.execute("COMMIT")
+        return text
     except BaseException:
         con.execute("ROLLBACK")
         raise
@@ -379,6 +425,7 @@ def _on_session_start(con, call: Call, session, ts: float) -> dict:
             note["more"] = len(others) - len(shown)
         store.log_event(con, "would_deliver", ts, hook=call.hook, session_id=call.sid, moment="session_start",
                         records=[orid for orid, _osid in shown], detail=note)
+        call.notices.append(("session_start", note, [orid for orid, _osid in shown], None))
     detail["roster"] = len(others)
     return detail
 
@@ -467,6 +514,7 @@ def _holders(con, call: Call, rid: int, text: str, bases: list, ts: float, momen
             note["more"] = len(who) - len(people)
         store.log_event(con, "would_deliver", ts, hook=call.hook, session_id=call.sid, agent_id=call.agent_id,
                         tool=call.tool, moment=moment, records=sorted(set(shown)), detail=note)
+        call.notices.append((moment, note, sorted(set(shown)), None))
     return {"tickets": len(tickets), "files": len(files), "held": len(set(shown))}
 
 
@@ -559,10 +607,11 @@ def _same_file(con, call: Call, desc: dict, ts: float) -> None:
             seen, status = (facts[1], facts[2]) if facts else (None, None)
             if not _counts_as_other(mine, theirs, seen, status, ts):
                 continue
-            store.log_event(con, "would_deliver", ts, hook=call.hook, session_id=call.sid, agent_id=call.agent_id,
-                            tool=call.tool, moment="same_file", records=[aid], dedupe=key,
-                            detail={"repo": name, "file": rel, "age_s": round(ts - ats), "at": desc["action"],
-                                    "other": _shown(con, other, repo_key, ts)})
+            detail = {"repo": name, "file": rel, "age_s": round(ts - ats), "at": desc["action"],
+                      "other": _shown(con, other, repo_key, ts)}
+            if store.log_event(con, "would_deliver", ts, hook=call.hook, session_id=call.sid, agent_id=call.agent_id,
+                               tool=call.tool, moment="same_file", records=[aid], dedupe=key, detail=detail):
+                call.notices.append(("same_file", detail, [aid], key))
 
 
 def _on_tool_failure(con, call: Call, session, ts: float) -> dict:
