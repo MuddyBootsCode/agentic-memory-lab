@@ -211,7 +211,7 @@ class Result:
 
 # ---------------------------------------------------------------- the store, read through SQLite
 
-Act =collections.namedtuple("Act", "ts id sid agent kind action worktree file brief")
+Act = collections.namedtuple("Act", "ts id sid agent kind action worktree file brief")
 
 
 class Store:
@@ -934,7 +934,7 @@ def main(argv=None, now=None) -> int:
     if not os.path.exists(ignore):
         with open(ignore, "w", encoding="utf-8") as fh:
             fh.write("*\n")
-    path =os.path.join(args.out, f"measure-{_utc(now, '%Y%m%dT%H%M%SZ')}.json")
+    path = os.path.join(args.out, f"measure-{_utc(now, '%Y%m%dT%H%M%SZ')}.json")
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(results(res, now), fh, indent=1, sort_keys=True)
     print(f"\nResults file: {path}")
