@@ -1212,6 +1212,37 @@ class TestDelivery:
         with open(f"{db}.errors.log") as fh:
             assert [ln.rstrip("\n").split("\t")[-1] for ln in fh] == ["OSError"]
 
+    def test_a_notice_written_to_a_closed_pipe_exits_0_and_is_offered_again(self, db, repo):
+        """The hook script with stdout a pipe whose read end is closed: the flush
+        fails, and the interpreter failed again flushing at exit, so the hook
+        exited 120 with a line on stderr. It must exit 0, say nothing, log no
+        delivered row, and deliver the notice at the next read."""
+        a, b = wt(repo, "a"), wt(repo, "b")
+        switch_on(db, "same_file")
+        edit(db, "s1", a, time.time() - 2 * MIN, a / "src" / "app.py", "t1")
+        script = os.path.join(os.path.dirname(os.path.dirname(__file__)), "src", "swarm_memory", "hook.py")
+
+        def read(tuid, stdout):
+            payload = {"hook_event_name": "PostToolUse", "session_id": "s2", "cwd": str(b), "tool_name": "Read",
+                       "tool_input": {"file_path": str(b / "src" / "app.py")}, "tool_use_id": tuid, "tool_response": {}}
+            return subprocess.run([sys.executable, "-I", "-S", script, "--db", db], input=json.dumps(payload).encode(),
+                                  stdout=stdout, stderr=subprocess.PIPE, timeout=30)
+
+        reader, writer = os.pipe()
+        os.close(reader)
+        try:
+            res = read("t2", writer)
+        finally:
+            os.close(writer)
+        assert (res.returncode, res.stderr) == (0, b"")
+        assert sent(db) == [] and len(delivered(db, "same_file")) == 1
+        with open(f"{db}.errors.log") as fh:
+            assert [ln.rstrip("\n").split("\t")[-1] for ln in fh] == ["BrokenPipeError"]
+        res = read("t3", subprocess.PIPE)
+        assert res.returncode == 0 and json.loads(res.stdout)["hookSpecificOutput"]["additionalContext"].startswith(
+            HEADER + "\nsrc/app.py was edited 2 min ago by another session in worktree a")
+        assert [m for _, m, _, _, _ in sent(db)] == ["same_file"]
+
     def test_a_busy_store_at_confirm_logs_nothing_counts_a_skip_and_raises_nothing(self, db, repo):
         """Codex run 3: the notice was written, the store is busy, so the
         confirm step skips and counts it; the notice may be offered once more."""
