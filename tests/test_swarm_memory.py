@@ -540,6 +540,20 @@ class TestWouldDeliver:
         assert [d[3]["sessions"] for d in delivered(db, "session_start") if d[0] == "s1"] == [[
             {"worktree": "a", "seen_min": 8, "branch": "agent/abc-101-a", "tickets": ["ABC-101"]}]]
 
+    def test_a_lead_writing_briefs_from_the_main_checkout_is_placed_there(self, db, repo):
+        """A brief written into a worktree hands out work, it is not work there,
+        so it does not place its writer: the exclusion _same_file makes too."""
+        a, b = wt(repo, "a"), wt(repo, "b")
+        for w in (a, b):
+            (w / "SWARM_BRIEF.md").write_text("Brief.\n")
+        start(db, "lead", repo, T)
+        for n, w in enumerate((a, b), 1):
+            tool_ok(db, "lead", repo, T + n * MIN, "Write", {"file_path": str(w / "SWARM_BRIEF.md"), "content": "x"},
+                    f"t{n}")
+        start(db, "worker", b, T + 10 * MIN)
+        assert [d[3]["sessions"] for d in delivered(db, "session_start") if d[0] == "worker"] == [[
+            {"worktree": "proj", "seen_min": 8, "branch": "main"}]]
+
     def test_a_read_in_another_checkout_does_not_move_a_session_from_its_cwd(self, db, repo):
         """Reading a file elsewhere is not working there. Shell calls leave no
         activity, so a read would keep a session placed away from its cwd."""

@@ -36,7 +36,8 @@ last 5 minutes. A session that finished earlier in the same checkout is the
 same line of work. A session is working in the checkout its cwd is in
 (``info.at``), unless it has edited a file in the last 60 minutes since its
 cwd got there: then it is working where its latest edit was. A read elsewhere
-does not move it. With its cwd outside any repo it is working where its
+does not move it, nor does a brief it wrote for a worker. With its cwd
+outside any repo it is working where its
 latest file activity or failure in the last 60 minutes was. With neither it
 has no known worktree, so it counts only while seen in the last 5 minutes. The
 same rule places the session a roster or a ticket lookup is for. For a file,
@@ -244,18 +245,23 @@ def _worktree_now(con, sid: str, session_rid: int, info: dict, since: float) -> 
     """Where a session is working: the checkout its cwd was in at its latest
     hook call (``info.at``), unless it has edited a file since its cwd got
     there, which places it where its latest edit was (D24). A read elsewhere
-    does not move it. With its cwd outside any repo, the worktree of its latest
-    file activity or failure since ``since``, and with neither, no known
-    worktree. Only a record last seen before ``info.at`` was kept falls back to
-    its latest worktree link."""
+    does not move it, nor does a brief it wrote: a brief hands out work, it is
+    not work in that worktree. With its cwd outside any repo, the worktree of
+    its latest file activity or failure since ``since``, and with neither, no
+    known worktree. Only a record last seen before ``info.at`` was kept falls
+    back to its latest worktree link."""
     at = info.get("at")
     if at:
-        row = con.execute(
-            "SELECT w.key FROM link s JOIN record r ON r.id = s.record_id AND r.kind = 'activity' AND r.action = 'edit'"
-            " JOIN link w ON w.record_id = r.id AND w.type = 'worktree'"
-            " WHERE s.type = 'session' AND s.key = ? AND s.ts >= ? ORDER BY s.ts DESC, r.id DESC LIMIT 1",
-            (sid, max(since, at.get("since", float("inf"))))).fetchone()
-        return row[0] if row else at.get("worktree")
+        for worktree, file_key in con.execute(
+                "SELECT w.key, f.key FROM link s"
+                " JOIN record r ON r.id = s.record_id AND r.kind = 'activity' AND r.action = 'edit'"
+                " JOIN link w ON w.record_id = r.id AND w.type = 'worktree'"
+                " JOIN link f ON f.record_id = r.id AND f.type = 'file'"
+                " WHERE s.type = 'session' AND s.key = ? AND s.ts >= ? ORDER BY s.ts DESC, r.id DESC",
+                (sid, max(since, at.get("since", float("inf"))))):
+            if os.path.basename(file_key.split("::", 1)[-1]) not in BRIEF_FILES:
+                return worktree
+        return at.get("worktree")
     row = con.execute(
         "SELECT w.key FROM link s JOIN record r ON r.id = s.record_id AND r.kind IN ('activity', 'failure')"
         " JOIN link w ON w.record_id = r.id AND w.type = 'worktree'"
