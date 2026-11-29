@@ -445,7 +445,9 @@ class TestWouldDeliver:
         (sid, _, records, detail), = delivered(db, "first_prompt")
         activity = q(db, "SELECT id FROM record WHERE kind = 'activity'")[0][0]
         assert sid == "s2" and records == sorted([session_record(db, "s1")[0], activity])
-        assert detail == {"tickets": ["ABC-101"], "files": ["src/app.py"]}
+        assert detail == {"tickets": ["ABC-101"], "files": ["src/app.py"], "sessions": [
+            {"worktree": "a", "seen_min": 2, "branch": "agent/abc-101-a", "tickets": ["ABC-101"],
+             "files": ["src/app.py"]}]}
 
     def test_a_brief_in_the_working_directory_is_looked_up_at_the_first_prompt(self, db, repo):
         """ollama-swarm and epic-squad workers get "Read ./SWARM_BRIEF.md ..." as
@@ -461,12 +463,37 @@ class TestWouldDeliver:
         (sid, _, records, detail), = delivered(db, "brief_file")
         activity = q(db, "SELECT id FROM record WHERE tool_use_id = 't1'")[0][0]
         assert sid == "w1" and records == sorted([session_record(db, "s1")[0], activity])
-        assert detail == {"tickets": ["ABC-101"], "files": ["src/app.py"]}
+        assert detail == {"tickets": ["ABC-101"], "files": ["src/app.py"], "sessions": [
+            {"worktree": "a", "seen_min": 1, "branch": "agent/abc-101-a", "tickets": ["ABC-101"],
+             "files": ["src/app.py"]}]}
         rid, info, _ = session_record(db, "w1")
         assert links(db, rid, "ticket") == ["ABC-101"] and json.loads(info)["ticket_from"] == "brief"
         for n in (1, 2):
             tool_ok(db, "w1", repo, T + 3 * MIN, "Read", {"file_path": str(repo / "SWARM_BRIEF.md")}, f"r{n}")
         assert len(delivered(db, "brief_file")) == 1
+
+    def test_a_quiet_holder_in_the_same_checkout_is_not_named(self, db, repo):
+        """D24 for the first prompt: the session before this one in the same
+        checkout held the same branch ticket."""
+        a = wt(repo, "a")
+        start(db, "s1", a, T)
+        edit(db, "s1", a, T + MIN, a / "src" / "app.py", "t1")
+        start(db, "s2", a, T + 13 * MIN)
+        fire(db, "UserPromptSubmit", "s2", a, T + 14 * MIN, prompt="Carry on with ABC-101 in src/app.py")
+        assert delivered(db, "first_prompt") == []
+
+    def test_a_ticket_holder_in_another_repo_is_named_with_its_repo_and_the_matched_ticket_only(self, db, repo, tmp_path):
+        """D25: the same ticket is the same work, so the holder is named, with
+        nothing else it holds."""
+        other = tmp_path / "other"
+        git("init", "-q", "-b", "abc-101-elsewhere", str(other))
+        start(db, "h", other, T)
+        start(db, "s2", wt(repo, "b"), T + MIN)
+        fire(db, "UserPromptSubmit", "s2", wt(repo, "b"), T + 2 * MIN, prompt="Continue ABC-101")
+        (_, _, _, detail), = delivered(db, "first_prompt")
+        assert detail == {"tickets": ["ABC-101"], "files": [], "sessions": [
+            {"worktree": "other", "seen_min": 2, "tickets": ["ABC-101"], "repo": "other",
+             "branch": "abc-101-elsewhere"}]}
 
     def test_a_brief_read_with_a_shell_command_is_still_looked_up(self, db, repo):
         """The lookup does not depend on how the worker reads its brief."""

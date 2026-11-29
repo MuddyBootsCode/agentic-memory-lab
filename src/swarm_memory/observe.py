@@ -306,14 +306,18 @@ def _on_prompt(con, call: Call, session, ts: float) -> dict:
     prompt = call.payload.get("prompt")
     prompt = prompt if isinstance(prompt, str) else ""
     bases = [b for b in (call.cwd, loc[2] if loc else None) if b]
-    detail = {"first": True, **_holders(con, call, rid, prompt, bases, ts, "first_prompt", "prompt")}
+    mine = os.path.realpath(loc[2]) if loc else None
+    repo_key = loc[0] if loc else None
+    detail = {"first": True, **_holders(con, call, rid, prompt, bases, ts, "first_prompt", "prompt", mine, repo_key)}
     here = next((p for p in (os.path.join(call.cwd, n) for n in BRIEF_FILES) if call.cwd and os.path.isfile(p)), None)
-    return {**detail, **_brief(con, call, rid, here, ts)}
+    return {**detail, **_brief(con, call, rid, here, ts, mine, repo_key)}
 
 
-def _holders(con, call: Call, rid: int, text: str, bases: list, ts: float, moment: str, source: str) -> dict:
-    """Moment 2 (D14): other sessions seen in the last 60 minutes that hold a
-    ticket the text names, or have edited a repo file it names. A brief file
+def _holders(con, call: Call, rid: int, text: str, bases: list, ts: float, moment: str, source: str,
+             mine: str | None, repo_key: str | None) -> dict:
+    """Moment 2 (D14): other agents seen in the last 60 minutes that hold a
+    ticket the text names, or have edited a repo file it names. Who counts as
+    another agent is D24, and what is shown about each is D25. A brief file
     is never a held file: each worker has its own. The text also supplies the
     session's ticket when it has none yet."""
     tickets = rules.prompt_tickets(text, call.keys)
@@ -326,36 +330,51 @@ def _holders(con, call: Call, rid: int, text: str, bases: list, ts: float, momen
     shown: list[int] = []
     hit_tickets: list[str] = []
     hit_files: list[str] = []
+    who: dict[str, set] = {}  # other session -> the tickets that matched it
     for t in tickets:
         rows = con.execute(
-            "SELECT r.id FROM link l JOIN record r ON r.id = l.record_id"
+            "SELECT r.id, r.session_id, r.ts_end, r.status FROM link l JOIN record r ON r.id = l.record_id"
             " WHERE l.type = 'ticket' AND l.key = ? AND r.kind = 'session' AND r.session_id != ?"
-            " AND r.ts_end >= ? AND r.status != 'ended'",
+            " AND r.ts_end >= ? AND r.status != 'ended' ORDER BY r.ts_end DESC",
             (t, call.sid, ts - WINDOW_S)).fetchall()
+        rows = [r for r in rows
+                if _counts_as_other(mine, _worktree_now(con, r[1], r[0], ts - WINDOW_S), r[2], r[3], ts)]
         if rows:
             hit_tickets.append(t)
             shown += [r[0] for r in rows]
-    for repo_key, _name, _wt, rel in files:
+            for r in rows:
+                who.setdefault(r[1], set()).add(t)
+    for repo_k, _name, named_in, rel in files:
         rows = con.execute(
-            "SELECT a.id, a.session_id FROM link l JOIN record a ON a.id = l.record_id"
+            "SELECT a.id, a.session_id, s.ts_end, s.status,"
+            " (SELECT w.key FROM link w WHERE w.record_id = a.id AND w.type = 'worktree')"
+            " FROM link l JOIN record a ON a.id = l.record_id"
             " JOIN record s ON s.kind = 'session' AND s.session_id = a.session_id"
             " WHERE l.type = 'file' AND l.key = ? AND a.kind = 'activity' AND a.action = 'edit'"
-            " AND a.session_id != ? AND s.ts_end >= ? AND s.status != 'ended' ORDER BY a.ts DESC",
-            (rules.file_key(repo_key, rel), call.sid, ts - WINDOW_S)).fetchall()
+            " AND a.session_id != ? AND s.ts_end >= ? AND s.status != 'ended' ORDER BY a.ts DESC, a.id DESC",
+            (rules.file_key(repo_k, rel), call.sid, ts - WINDOW_S)).fetchall()
         latest: dict = {}
-        for aid, other in rows:
-            latest.setdefault(other, aid)
+        for aid, other, seen, status, theirs in rows:
+            # D24 compares the worktree the named file was found in with the worktree of the other edit.
+            if other not in latest and _counts_as_other(named_in, theirs, seen, status, ts):
+                latest[other] = aid
         if latest:
             hit_files.append(rel)
             shown += list(latest.values())
+            for other in latest:
+                who.setdefault(other, set())
     if shown:
+        people = list(who)[:SHOWN_LIMIT]
+        note = {"tickets": hit_tickets, "files": hit_files,
+                "sessions": [_shown(con, osid, repo_key, ts, matched=who[osid]) for osid in people]}
+        if len(who) > len(people):
+            note["more"] = len(who) - len(people)
         store.log_event(con, "would_deliver", ts, hook=call.hook, session_id=call.sid, agent_id=call.agent_id,
-                        tool=call.tool, moment=moment, records=sorted(set(shown)),
-                        detail={"tickets": hit_tickets, "files": hit_files})
+                        tool=call.tool, moment=moment, records=sorted(set(shown)), detail=note)
     return {"tickets": len(tickets), "files": len(files), "held": len(set(shown))}
 
 
-def _brief(con, call: Call, rid: int, path: str | None, ts: float) -> dict:
+def _brief(con, call: Call, rid: int, path: str | None, ts: float, mine: str | None, repo_key: str | None) -> dict:
     """A swarm worker's prompt only says to read its brief file (ollama-swarm
     SWARM_BRIEF.md, epic-squad EPIC_BRIEF.md), so the hook reads the brief
     itself and runs the Moment 2 lookup over it, once per session."""
@@ -370,7 +389,7 @@ def _brief(con, call: Call, rid: int, path: str | None, ts: float) -> dict:
     store.log_event(con, "mark", ts, hook=call.hook, session_id=call.sid, dedupe=key)
     root = rules.locate(path)
     bases = [os.path.dirname(path)] + ([root[2]] if root else [])
-    return {"brief": _holders(con, call, rid, text, bases, ts, "brief_file", "brief")}
+    return {"brief": _holders(con, call, rid, text, bases, ts, "brief_file", "brief", mine, repo_key)}
 
 
 # ---------------------------------------------------------------- tool calls
@@ -412,7 +431,8 @@ def _on_tool_success(con, call: Call, session, ts: float) -> dict:
             _same_file(con, call, desc, ts)
     read = next((os.path.join(wt, rel) for _k, _n, wt, rel in desc["files"]
                  if desc["action"] == "read" and os.path.basename(rel) in BRIEF_FILES), None)
-    return {"activity": made, "files": len(desc["files"]), **_brief(con, call, rid, read, ts)}
+    return {"activity": made, "files": len(desc["files"]),
+            **_brief(con, call, rid, read, ts, os.path.realpath(loc[2]) if loc else None, loc[0] if loc else None)}
 
 
 def _same_file(con, call: Call, desc: dict, ts: float) -> None:
