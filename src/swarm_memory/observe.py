@@ -52,6 +52,9 @@ from swarm_memory import rules, store
 
 WINDOW_S = 60 * 60
 ROSTER_LIMIT = 20
+ACTIVE_S = 5 * 60  # D24: a session in the same worktree counts while it was seen this recently
+SHOWN_LIMIT = 5  # D25: sessions one notice lists
+FILES_SHOWN = 3  # D25: edited files shown per listed session
 BRIEF_FILES = ("SWARM_BRIEF.md", "EPIC_BRIEF.md")
 BRIEF_MAX_BYTES = 64 * 1024
 HOOKS = ("SessionStart", "UserPromptSubmit", "PostToolUse", "PostToolUseFailure", "SessionEnd")
@@ -180,6 +183,86 @@ def _ensure_session(con, call: Call, ts: float):
     return rid, loc
 
 
+# ---------------------------------------------------------------- who counts, and what a notice shows
+
+def _session_facts(con, sid: str):
+    """``(record id, last seen, status, info)`` of a session, or None."""
+    row = con.execute("SELECT id, ts_end, status, info FROM record WHERE kind = 'session' AND session_id = ?",
+                      (sid,)).fetchone()
+    if row is None:
+        return None
+    return row[0], row[1], row[2], json.loads(row[3]) if row[3] else {}
+
+
+def _worktree_now(con, sid: str, session_rid: int, since: float) -> str | None:
+    """Where a session is working: the worktree of its latest file activity or
+    failure since ``since``, else the worktree it was most recently first seen in."""
+    row = con.execute(
+        "SELECT w.key FROM link s JOIN record r ON r.id = s.record_id AND r.kind IN ('activity', 'failure')"
+        " JOIN link w ON w.record_id = r.id AND w.type = 'worktree'"
+        " WHERE s.type = 'session' AND s.key = ? AND s.ts >= ? ORDER BY s.ts DESC, r.id DESC LIMIT 1",
+        (sid, since)).fetchone()
+    if row is None:
+        row = con.execute("SELECT key FROM link WHERE record_id = ? AND type = 'worktree' ORDER BY ts DESC LIMIT 1",
+                          (session_rid,)).fetchone()
+    return row[0] if row else None
+
+
+def _counts_as_other(my_worktree, other_worktree, other_seen, other_status, ts: float) -> bool:
+    """D24: another agent is a session whose work is in another worktree, or
+    one in the same worktree that was seen in the last five minutes. A session
+    that finished earlier in this checkout is the same line of work."""
+    if other_worktree and other_worktree != my_worktree:
+        return True
+    return other_status != "ended" and other_seen is not None and other_seen >= ts - ACTIVE_S
+
+
+def _edited_files(con, sid: str, repo_key: str, since: float) -> list[str]:
+    """Up to three repo-relative paths the session edited in this repo since
+    ``since``, most recent first. A brief file is never listed."""
+    prefix = repo_key + "::"
+    out: list[str] = []
+    rows = con.execute(
+        "SELECT f.key FROM link s JOIN record r ON r.id = s.record_id AND r.kind = 'activity' AND r.action = 'edit'"
+        " JOIN link f ON f.record_id = r.id AND f.type = 'file'"
+        " WHERE s.type = 'session' AND s.key = ? AND s.ts >= ? ORDER BY s.ts DESC, r.id DESC", (sid, since))
+    for (key,) in rows:
+        rel = key[len(prefix):] if key.startswith(prefix) else None
+        if rel and rel not in out and os.path.basename(rel) not in BRIEF_FILES:
+            out.append(rel)
+            if len(out) == FILES_SHOWN:
+                break
+    return out
+
+
+def _shown(con, sid: str, repo_key: str | None, ts: float, matched=()) -> dict | None:
+    """D25: what a notice shows about another session, as names from the store.
+    Its branch and tickets are shown only when it has worked in this repo and
+    no other, so a ticket never crosses repos. A holder elsewhere is shown with
+    only the tickets that matched, and with its repo and branch when it has
+    worked in one repo."""
+    facts = _session_facts(con, sid)
+    if facts is None:
+        return None
+    rid, seen, _status, info = facts
+    repos = [k for (k,) in con.execute("SELECT key FROM link WHERE record_id = ? AND type = 'repo'", (rid,))]
+    now = _worktree_now(con, sid, rid, ts - WINDOW_S)
+    out = {"worktree": os.path.basename(now) if now else None,
+           "seen_min": max(0, int((ts - seen) // 60)) if seen is not None else None}
+    if repo_key and repos == [repo_key]:
+        out["branch"] = info.get("branch")
+        out["tickets"] = sorted(k for (k,) in con.execute(
+            "SELECT key FROM link WHERE record_id = ? AND type = 'ticket'", (rid,)))
+    elif matched:
+        out["tickets"] = sorted(matched)
+        if len(repos) == 1:
+            out["repo"] = rules.repo_name(repos[0])
+            out["branch"] = info.get("branch")
+    if repo_key:
+        out["files"] = _edited_files(con, sid, repo_key, ts - WINDOW_S)
+    return {k: v for k, v in out.items() if v not in (None, [], "")}
+
+
 # ---------------------------------------------------------------- SessionStart
 
 def _on_session_start(con, call: Call, session, ts: float) -> dict:
@@ -191,17 +274,24 @@ def _on_session_start(con, call: Call, session, ts: float) -> dict:
     ticket = rules.branch_ticket(rules.branch(loc[3]), call.keys)
     if ticket:
         store.add_links(con, rid, ts, [("ticket", ticket)])
+    mine = os.path.realpath(loc[2])
     rows = con.execute(
-        "SELECT r.id FROM record r WHERE r.kind = 'session' AND r.ts_end >= ? AND r.session_id != ?"
-        " AND r.status != 'ended'"
+        "SELECT r.id, r.session_id, r.ts_end, r.status FROM record r WHERE r.kind = 'session' AND r.ts_end >= ?"
+        " AND r.session_id != ? AND r.status != 'ended'"
         " AND EXISTS (SELECT 1 FROM link l WHERE l.record_id = r.id AND l.type IN ('repo', 'touched_repo')"
         " AND l.key = ?)"
         " ORDER BY r.ts_end DESC LIMIT ?",
         (ts - WINDOW_S, call.sid, loc[0], ROSTER_LIMIT)).fetchall()
-    if rows:
+    others = [(orid, osid) for orid, osid, seen, status in rows
+              if _counts_as_other(mine, _worktree_now(con, osid, orid, ts - WINDOW_S), seen, status, ts)]
+    if others:
+        shown = others[:SHOWN_LIMIT]
+        note = {"source": source, "repo": loc[1], "sessions": [_shown(con, osid, loc[0], ts) for _orid, osid in shown]}
+        if len(others) > len(shown):
+            note["more"] = len(others) - len(shown)
         store.log_event(con, "would_deliver", ts, hook=call.hook, session_id=call.sid, moment="session_start",
-                        records=[r[0] for r in rows], detail={"source": source, "repo": loc[1]})
-    detail["roster"] = len(rows)
+                        records=[orid for orid, _osid in shown], detail=note)
+    detail["roster"] = len(others)
     return detail
 
 

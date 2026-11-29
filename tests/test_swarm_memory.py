@@ -360,7 +360,64 @@ class TestWouldDeliver:
         start(db, "s2", wt(repo, "b"), T + 10 * MIN)
         (sid, _, records, detail), = delivered(db, "session_start")
         assert sid == "s2" and records == [session_record(db, "s1")[0]]
-        assert detail == {"source": "startup", "repo": "proj"}
+        assert detail == {"source": "startup", "repo": "proj", "sessions": [
+            {"worktree": "a", "seen_min": 10, "branch": "agent/abc-101-a", "tickets": ["ABC-101"]}]}
+
+    def test_a_finished_session_in_the_same_checkout_is_not_on_the_roster(self, db, repo):
+        """D24, from the live log: a follow-on session in one checkout is the
+        same line of work as the quiet session before it."""
+        a = wt(repo, "a")
+        start(db, "s1", a, T)
+        start(db, "s2", a, T + 13 * MIN)
+        assert delivered(db, "session_start") == []
+
+    def test_a_session_at_work_in_the_same_checkout_is_on_the_roster(self, db, repo):
+        """D24: the same worktree counts while the other session was seen in the last five minutes."""
+        a = wt(repo, "a")
+        start(db, "s1", a, T)
+        start(db, "s2", a, T + 4 * MIN)
+        assert [d[0] for d in delivered(db, "session_start")] == ["s2"]
+
+    def test_a_roster_lists_five_sessions_and_counts_the_rest(self, db, repo):
+        """D25: most recently seen first, five at most."""
+        a = wt(repo, "a")
+        for n in range(7):
+            start(db, f"s{n}", a, T + n)
+        start(db, "new", wt(repo, "b"), T + MIN)
+        (_, _, records, detail), = [d for d in delivered(db, "session_start") if d[0] == "new"]
+        assert records == [session_record(db, f"s{n}")[0] for n in (6, 5, 4, 3, 2)]
+        assert len(detail["sessions"]) == 5 and detail["more"] == 2
+
+    def test_a_listed_session_shows_its_worktree_branch_ticket_and_last_three_edited_files(self, db, repo):
+        a = wt(repo, "a")
+        (a / "notes.md").write_text("n\n")
+        for n, name in enumerate(["README.md", "src/app.py", "scripts/run.sh", "notes.md", "src/app.py"]):
+            edit(db, "s1", a, T + n * MIN, a / name, f"t{n}")
+        start(db, "s2", wt(repo, "b"), T + 10 * MIN)
+        (_, _, _, detail), = delivered(db, "session_start")
+        assert detail["sessions"] == [{"worktree": "a", "seen_min": 6, "branch": "agent/abc-101-a",
+                                       "tickets": ["ABC-101"], "files": ["src/app.py", "notes.md", "scripts/run.sh"]}]
+
+    def test_a_session_that_only_touched_this_repo_from_outside_shows_no_ticket_or_branch(self, db, repo, tmp_path):
+        """D25: a lead working from outside the repo may hold another project's ticket."""
+        desk = tmp_path / "desk"
+        desk.mkdir()
+        start(db, "lead", desk, T)
+        fire(db, "UserPromptSubmit", "lead", desk, T + 1, prompt="Plan ABC-900 for the other project")
+        edit(db, "lead", desk, T + MIN, repo / "src" / "app.py", "t1")
+        start(db, "s2", wt(repo, "b"), T + 2 * MIN)
+        (_, _, _, detail), = delivered(db, "session_start")
+        assert detail["sessions"] == [{"worktree": "proj", "seen_min": 1, "files": ["src/app.py"]}]
+
+    def test_a_session_that_worked_in_two_repos_shows_no_ticket_or_branch(self, db, repo, tmp_path):
+        """D25: its branch and ticket may belong to the other repo."""
+        other = tmp_path / "other"
+        git("init", "-q", "-b", "abc-555-elsewhere", str(other))
+        start(db, "mover", other, T)
+        tool_ok(db, "mover", wt(repo, "a"), T + MIN, "Bash", {"command": "ls"}, "t1")
+        start(db, "s2", wt(repo, "b"), T + 2 * MIN)
+        (_, _, _, detail), = delivered(db, "session_start")
+        assert detail["sessions"] == [{"worktree": "a", "seen_min": 1}]
 
     def test_session_start_skips_idle_ended_and_other_repo_sessions(self, db, repo, tmp_path):
         other = tmp_path / "other"
