@@ -68,12 +68,19 @@ agent is judged by ``observe._counts_as_other``, one rule and not a copy.
   them all. A roster puts the most recently seen first. Holders are in the
   hook's order: holders of the prompt's tickets in ticket order, most recently
   seen first, then editors of its files in file order, latest edit first.
-* Names follow ``observe._shown``: the folder of ``worktree_at``, the branch and
-  tickets only when the session's repo links are exactly this repo (the
-  ``ticket_in`` tickets for this repo, else its ``ticket`` links; for holders,
-  the tickets that matched), and up to three non-brief files it edited in this
-  repo in the last 60 minutes (for a same-file notice, the file). A logged or
-  delivered notice takes its names from the row's detail.
+* A recomputed notice builds the detail the hook would have logged, in the
+  as-built shape. Each listed session, in the order the notice lists them,
+  follows ``observe._shown``: the folder of ``worktree_at``, the minutes since
+  it was seen, the branch and tickets only when its repo links are exactly this
+  repo (the ``ticket_in`` tickets for this repo, else its ``ticket`` links;
+  for holders, the tickets that matched), sorted, and up to three non-brief
+  files it edited in this repo in the last 60 minutes, most recent first. A
+  roster adds ``more``, holders add ``more`` and the row's tickets and files,
+  and a same-file notice is ``file``, ``age_s`` and ``other``.
+* A notice's names are what its text shows: ``notice.displayed`` of its
+  detail, after the list limits and the shortening. A logged notice's detail is
+  its row's, and so is a delivered roster or holders notice's. A delivered
+  same-file notice's is the delivered row's ``shown``.
 * Recompute check, from the rules-live time: the same-file recompute is
   compared with the as-built rows by triple. The roster check is one-sided: of
   the sessions each as-built roster row names, how many also count under
@@ -91,11 +98,16 @@ records in the window: thinking and tool inputs are not read.
 
 Mention
 
-A name is found when it occurs with no letter, digit, ``_`` or ``-`` directly
-before or after it, case-sensitive, and never when it is shorter than 3
-characters. As first written, any worktree, branch, ticket or file of the
-notice counts. Under D28 (proposed), names the receiving session has from its
-own work are left out: its own worktree folders, branches and tickets, the
+A name is a value as the notice's text shows it. One shown in full is found
+when it occurs with no letter, digit, ``_`` or ``-`` directly before or after
+it, case-sensitive. One shown cut (it starts with ``notice.CUT``) is found when
+its tail, without the mark, occurs with no such character directly after it,
+so a mention of the full name still counts. A name or tail shorter than 3
+characters is never found, and a name the text does not show (a fourth ticket,
+a session past five or one naming nothing) never counts. As first written, any
+name of the notice counts. Under D28 (proposed), names the receiving session
+has from its own work are left out, a value shown cut when the left-out name
+ends with its tail: its own worktree folders, branches and tickets, the
 opened file of a same-file notice, the tickets and files a holders prompt or
 brief named, the branches main, master and HEAD, and a worktree folder named
 like the repo. Only the kinds of name found are recorded, never the names.
@@ -155,7 +167,7 @@ sys.path.insert(0, os.path.join(ROOT, "src"))
 sys.path.insert(0, os.path.join(ROOT, "experiments", "replay"))
 
 import replay  # noqa: E402
-from swarm_memory import observe, rules, store  # noqa: E402
+from swarm_memory import notice, observe, rules, store  # noqa: E402
 from swarm_memory.observe import BRIEF_FILES, FILES_SHOWN, SHOWN_LIMIT, WINDOW_S  # noqa: E402
 
 KINDS = ("roster", "holders", "same_file")
@@ -175,12 +187,6 @@ def _names() -> dict:
     return {k: set() for k in NAME_KINDS}
 
 
-def _add(names: dict, kind: str, values) -> None:
-    for v in values if isinstance(values, (list, tuple, set)) else [values]:
-        if isinstance(v, str) and v:
-            names[kind].add(v)
-
-
 def _rel(file_key: str) -> str:
     return file_key.split("::", 1)[-1]
 
@@ -195,12 +201,15 @@ class Notice:
     shows. ``asked`` holds what a holders prompt or brief named. ``file`` and
     ``other_worktree`` are a same-file notice's file key and the worktree of
     the other session's edit. ``kept`` is, for a recomputed roster or holders
-    notice, how many sessions counted. ``listed`` holds the five it shows."""
+    notice, how many sessions counted. ``listed`` holds the five it shows.
+    ``moment`` and ``detail`` are what its text renders from, in the as-built
+    shape, and ``names`` is ``notice.displayed`` of them."""
 
     def __init__(self, kind, period, source, ts, session, subagent, listed, names, repo=None, asked=(),
-                 file=None, other_worktree=None, kept=None):
+                 file=None, other_worktree=None, kept=None, moment=None, detail=None):
         self.kind, self.period, self.source, self.ts, self.session = kind, period, source, ts, session
         self.subagent, self.listed, self.names, self.repo, self.kept = subagent, list(listed), names, repo, kept
+        self.moment, self.detail = moment, detail
         self.asked, self.file, self.other_worktree = set(asked), file, other_worktree
         self.window = None  # "no transcript", "no turn" or "read"
         self.records: list = []  # the window's transcript records, for the sample
@@ -339,21 +348,11 @@ def _as_built(moment, detail) -> bool:
     return moment == "same_file" or (moment in MOMENT_KIND and isinstance(detail.get("sessions"), list))
 
 
-def _detail_names(moment, detail) -> dict:
+def _shown_names(moment, detail) -> dict:
+    """The names a notice's text shows, as ``notice.displayed`` gives them."""
     names = _names()
-    if moment == "same_file":
-        other = detail.get("other") or {}
-        _add(names, "worktree", other.get("worktree"))
-        _add(names, "branch", other.get("branch"))
-        _add(names, "ticket", other.get("tickets") or [])
-        _add(names, "file", detail.get("file"))
-    else:
-        for shown in detail.get("sessions") or []:
-            if isinstance(shown, dict):
-                _add(names, "worktree", shown.get("worktree"))
-                _add(names, "branch", shown.get("branch"))
-                _add(names, "ticket", shown.get("tickets") or [])
-                _add(names, "file", shown.get("files") or [])
+    for kind, value in notice.displayed(moment, detail):
+        names[kind].add(value)
     return names
 
 
@@ -407,8 +406,8 @@ def _from_row(st: Store, kind, period, source, ts, sid, agent, moment, records, 
         file, other_worktree = st.link(records[0], "file"), st.link(records[0], "worktree")
     asked = set(detail.get("tickets") or []) | set(detail.get("files") or []) if kind == "holders" else ()
     repo = file.rsplit("::", 1)[0] if file else st.repo_at(sid, ts)
-    return Notice(kind, period, source, ts, sid, agent is not None, listed, _detail_names(moment, detail),
-                  repo=repo, asked=asked, file=file, other_worktree=other_worktree)
+    return Notice(kind, period, source, ts, sid, agent is not None, listed, _shown_names(moment, detail),
+                  repo=repo, asked=asked, file=file, other_worktree=other_worktree, moment=moment, detail=detail)
 
 
 def from_rows(st: Store, recomputed_triples=frozenset()) -> tuple[list, dict]:
@@ -448,38 +447,27 @@ def as_built_rows(st: Store) -> list:
 
 # ---------------------------------------------------------------- the recompute
 
-def shown(st: Store, other, repo_key, ts, matched=None, file_rel=None) -> dict:
-    """The names a notice shows about another session, following ``observe._shown``."""
-    names = _names()
-    where = st.worktree_at(other, ts)
-    if where:
-        names["worktree"].add(os.path.basename(where))
+def shown(st: Store, other, repo_key, ts, matched=None) -> dict:
+    """What a notice shows about another session, in the shape of ``observe._shown``."""
+    where, seen = st.worktree_at(other, ts), st.seen_at(other, ts)
+    out = {"worktree": os.path.basename(where) if where else None,
+           "seen_min": max(0, int((ts - seen) // 60)) if seen is not None else None}
     repos = {key for _t, key in st.session_links(other, "repo", ts)}
     if repo_key and repos == {repo_key}:
-        _add(names, "branch", st.info(other).get("branch"))
+        out["branch"] = st.info(other).get("branch")
         prefix = repo_key + "::"
         tickets = [key[len(prefix):] for _t, key in st.session_links(other, "ticket_in", ts) if key.startswith(prefix)]
-        _add(names, "ticket", tickets or [key for _t, key in st.session_links(other, "ticket", ts)])
+        out["tickets"] = sorted(tickets or [key for _t, key in st.session_links(other, "ticket", ts)])
     if matched is not None:
-        names["ticket"] = set(matched)
-    if file_rel is not None:
-        names["file"] = {file_rel}
-    elif repo_key:
+        out["tickets"] = sorted(matched)
+    if repo_key:
         files = []
         for a in reversed(st._recent(other, ts)):
             if a.kind == "activity" and a.action == "edit" and a.file and a.file.startswith(repo_key + "::"):
                 if _rel(a.file) not in files:
                     files.append(_rel(a.file))
-        names["file"] = set(files[:FILES_SHOWN])
-    return names
-
-
-def _union(parts) -> dict:
-    names = _names()
-    for part in parts:
-        for kind in NAME_KINDS:
-            names[kind] |= part[kind]
-    return names
+        out["files"] = files[:FILES_SHOWN]
+    return out
 
 
 def recompute_same_file(st: Store, lo: float, hi: float) -> list:
@@ -500,9 +488,10 @@ def recompute_same_file(st: Store, lo: float, hi: float) -> list:
                                         a.ts):
                 done.add((a.sid, a.file, other))
                 repo = a.file.rsplit("::", 1)[0]
+                detail = {"file": _rel(a.file), "age_s": round(a.ts - e.ts), "other": shown(st, other, repo, a.ts)}
                 out.append(Notice("same_file", "before", "recomputed", a.ts, a.sid, a.agent is not None, [other],
-                                  shown(st, other, repo, a.ts, file_rel=_rel(a.file)), repo=repo, file=a.file,
-                                  other_worktree=e.worktree))
+                                  _shown_names("same_file", detail), repo=repo, file=a.file,
+                                  other_worktree=e.worktree, moment="same_file", detail=detail))
     return out
 
 
@@ -534,9 +523,11 @@ def recompute_roster(st: Store, hi: float) -> list:
         listed = [other for _s, other in sorted(found)]
         if listed:
             repo = st.repo_at(sid, ts)
-            names = _union(shown(st, o, repo, ts) for o in listed[:SHOWN_LIMIT])
-            out.append(Notice("roster", "before", "recomputed", ts, sid, agent is not None, listed[:SHOWN_LIMIT], names,
-                              repo=repo, kept=len(listed)))
+            built = {"sessions": [shown(st, o, repo, ts) for o in listed[:SHOWN_LIMIT]]}
+            if len(listed) > SHOWN_LIMIT:
+                built["more"] = len(listed) - SHOWN_LIMIT
+            out.append(Notice("roster", "before", "recomputed", ts, sid, agent is not None, listed[:SHOWN_LIMIT],
+                              _shown_names(moment, built), repo=repo, kept=len(listed), moment=moment, detail=built))
     return out
 
 
@@ -565,10 +556,14 @@ def recompute_holders(st: Store, hi: float) -> list:
         if kept:
             repo = st.repo_at(sid, ts)
             people = sorted(kept, key=rank.get)[:SHOWN_LIMIT]
-            names = _union(shown(st, o, repo, ts, matched=kept[o]) for o in people)
+            built = {"tickets": list(detail.get("tickets") or []), "files": list(detail.get("files") or []),
+                     "sessions": [shown(st, o, repo, ts, matched=kept[o]) for o in people]}
+            if len(kept) > len(people):
+                built["more"] = len(kept) - len(people)
             asked = asked_tickets | set(detail.get("files") or [])
-            out.append(Notice("holders", "before", "recomputed", ts, sid, agent is not None, people, names,
-                              repo=repo, asked=asked, kept=len(kept)))
+            out.append(Notice("holders", "before", "recomputed", ts, sid, agent is not None, people,
+                              _shown_names(moment, built), repo=repo, asked=asked, kept=len(kept), moment=moment,
+                              detail=built))
     return out
 
 
@@ -673,10 +668,28 @@ def window(records, ts):
 
 def found(name, text) -> bool:
     """A name occurs with no letter, digit, ``_`` or ``-`` directly before or
-    after it. Case-sensitive. A name shorter than 3 characters is never found."""
-    if not isinstance(name, str) or len(name) < MIN_NAME:
+    after it. Case-sensitive. A name shown cut, which starts with
+    ``notice.CUT``, is found by its tail with no such character directly after
+    it, so its full name is found too. A name or a tail shorter than 3
+    characters is never found."""
+    if not isinstance(name, str):
         return False
-    return re.search(rf"(?<![{EDGE}]){re.escape(name)}(?![{EDGE}])", text) is not None
+    cut = name.startswith(notice.CUT)
+    name = name[len(notice.CUT):] if cut else name
+    if len(name) < MIN_NAME:
+        return False
+    before = "" if cut else rf"(?<![{EDGE}])"
+    return re.search(rf"{before}{re.escape(name)}(?![{EDGE}])", text) is not None
+
+
+def _is(value: str, name) -> bool:
+    """Whether ``name`` is the one shown as ``value``: the same, or, for a value
+    shown cut, a name that ends with its tail."""
+    if not isinstance(name, str):
+        return False
+    if value.startswith(notice.CUT):
+        return name.endswith(value[len(notice.CUT):])
+    return name == value
 
 
 def own_names(st: Store, sid) -> dict:
@@ -687,20 +700,21 @@ def own_names(st: Store, sid) -> dict:
             "ticket": {key for _t, key in st.session_links(sid, "ticket")}}
 
 
-def mention(notice: Notice, text: str, own: dict, repo_name) -> tuple[set, set]:
+def mention(n: Notice, text: str, own: dict, repo_name) -> tuple[set, set]:
     """The kinds of name found in the agent's text: under D28 (only names the
     receiving session could not have from its own work), and as first written."""
     left_out = {k: set() for k in NAME_KINDS}
     left_out["worktree"] |= set(own.get("worktree", ())) | ({repo_name} if repo_name else set())
     left_out["branch"] |= set(own.get("branch", ())) | COMMON_BRANCHES
     left_out["ticket"] |= set(own.get("ticket", ()))
-    if notice.kind == "same_file" and notice.file:
-        left_out["file"].add(_rel(notice.file))
-    if notice.kind == "holders":
-        left_out["ticket"] |= notice.asked
-        left_out["file"] |= notice.asked
-    first = {k for k in NAME_KINDS if any(found(v, text) for v in notice.names[k])}
-    d28 = {k for k in NAME_KINDS if any(found(v, text) for v in notice.names[k] - left_out[k])}
+    if n.kind == "same_file" and n.file:
+        left_out["file"].add(_rel(n.file))
+    if n.kind == "holders":
+        left_out["ticket"] |= n.asked
+        left_out["file"] |= n.asked
+    first = {k for k in NAME_KINDS if any(found(v, text) for v in n.names[k])}
+    d28 = {k for k in NAME_KINDS
+           if any(found(v, text) for v in n.names[k] if not any(_is(v, name) for name in left_out[k]))}
     return d28, first
 
 

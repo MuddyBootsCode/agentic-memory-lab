@@ -21,6 +21,11 @@ characters in all, and leaves out a notice that does not fit.
 
 Every notice starts with ``HEADER``, so an agent can tell an observed fact from
 an instruction.
+
+``displayed`` names what the text shows: each worktree, branch, ticket and file
+value of its lines, after the list limits and the shortening, so a value shown
+cut starts with ``CUT``. It reads the same fitted pieces ``lines`` joins, so
+the two cannot drift.
 """
 
 from __future__ import annotations
@@ -33,8 +38,10 @@ SESSIONS_SHOWN = 5
 MAX_CHARS = 1200  # one notice, header included: the bound the limits above guarantee
 TOTAL_MAX = 4000  # everything one hook call hands back
 CUT = "…"
+NAME_KINDS = ("worktree", "branch", "ticket", "file")  # the kinds of value ``displayed`` returns
 
-# A line is built from pieces: (False, fixed text) or (True, a value that may be shortened).
+# A line is built from pieces: (None, fixed text) or (kind, a value that may be
+# shortened), where kind is "repo", "worktree", "branch", "ticket" or "file".
 
 
 def clean(value) -> str:
@@ -65,21 +72,36 @@ def _fit(values: list[str], budget: int) -> list[str]:
     return [v if len(v) <= lo else CUT + v[len(v) - lo + 1:] for v in values]
 
 
-def _line(pieces: list) -> str:
-    """One line within ``LINE_MAX``: its values are shortened until it fits."""
-    fixed = sum(len(text) for is_value, text in pieces if not is_value)
-    values = iter(_fit([text for is_value, text in pieces if is_value], LINE_MAX - fixed))
-    return "".join(next(values) if is_value else text for is_value, text in pieces)[:LINE_MAX]
+def _fitted(pieces: list) -> list:
+    """One line's pieces within ``LINE_MAX``: its values are shortened until it
+    fits, and as a last resort the line is cut at ``LINE_MAX``. A value that
+    cut reaches is no longer shown whole, so it becomes fixed text."""
+    fixed = sum(len(text) for kind, text in pieces if kind is None)
+    values = iter(_fit([text for kind, text in pieces if kind is not None], LINE_MAX - fixed))
+    out, size = [], 0
+    for kind, text in pieces:
+        if kind is not None:
+            text = next(values)
+        if size + len(text) > LINE_MAX:
+            out.append((None, text[:LINE_MAX - size]))
+            break
+        out.append((kind, text))
+        size += len(text)
+    return out
+
+
+def _text(line: list) -> str:
+    return "".join(text for _kind, text in line)
 
 
 def _joined(groups: list[list], sep: str) -> list:
     out: list = []
     for n, group in enumerate(groups):
-        out += ([(False, sep)] if n else []) + group
+        out += ([(None, sep)] if n else []) + group
     return out
 
 
-def _group(one: str, many: str, values, last: str) -> list:
+def _group(one: str, many: str, values, last: str, kind: str) -> list:
     """A label and the values it names, such as "tickets A and B", at most
     ``LIST_SHOWN`` of them, then "and N more". ``last`` joins the final pair of
     a list that names every value: " and " for tickets, ", " for files."""
@@ -87,39 +109,46 @@ def _group(one: str, many: str, values, last: str) -> list:
     if not shown:
         return []
     head, rest = shown[:LIST_SHOWN], len(shown) - LIST_SHOWN
-    pieces = [(False, (one if len(shown) == 1 else many) + " ")]
+    pieces = [(None, (one if len(shown) == 1 else many) + " ")]
     for n, value in enumerate(head):
         if n:
-            pieces.append((False, last if n == len(head) - 1 and rest <= 0 else ", "))
-        pieces.append((True, value))
+            pieces.append((None, last if n == len(head) - 1 and rest <= 0 else ", "))
+        pieces.append((kind, value))
     if rest > 0:
-        pieces.append((False, f" and {rest} more"))
+        pieces.append((None, f" and {rest} more"))
     return pieces
 
 
-def entry(shown: dict) -> str | None:
-    """One listed session, or None when it names no repo, worktree, branch,
-    ticket or file: a line with only a time tells an agent nothing."""
-    fields = [[(False, f"{label} "), (True, clean(shown[label]))] for label in ("repo", "worktree", "branch")
+def _entry(shown: dict) -> list | None:
+    """The fitted pieces of one listed session's line, or None when it names no
+    repo, worktree, branch, ticket or file: a line with only a time tells an
+    agent nothing."""
+    fields = [[(None, f"{label} "), (label, clean(shown[label]))] for label in ("repo", "worktree", "branch")
               if shown.get(label)]
-    tickets = _group("ticket", "tickets", shown.get("tickets"), " and ")
-    files = _group("edited:", "edited:", shown.get("files"), ", ")
+    tickets = _group("ticket", "tickets", shown.get("tickets"), " and ", "ticket")
+    files = _group("edited:", "edited:", shown.get("files"), ", ", "file")
     if tickets:
         fields.append(tickets)
     if not fields and not files:
         return None
     if shown.get("seen_min") is not None:
-        fields.append([(False, "seen " + _ago(shown["seen_min"]))])
+        fields.append([(None, "seen " + _ago(shown["seen_min"]))])
     if files:
         fields.append(files)
-    return _line([(False, "- ")] + _joined(fields, ", "))
+    return _fitted([(None, "- ")] + _joined(fields, ", "))
 
 
-def _found(note: dict) -> list[tuple[int, str]]:
+def entry(shown: dict) -> str | None:
+    """One listed session, or None when it names nothing."""
+    line = _entry(shown)
+    return _text(line) if line else None
+
+
+def _found(note: dict) -> list[tuple[int, list]]:
     """``(index in note["sessions"], line)`` for each session that names something."""
     out = []
     for n, shown in enumerate(note.get("sessions") or []):
-        line = entry(shown) if isinstance(shown, dict) else None
+        line = _entry(shown) if isinstance(shown, dict) else None
         if line:
             out.append((n, line))
     return out
@@ -136,45 +165,56 @@ def listed(moment: str, note: dict) -> list[int]:
     return []
 
 
-def _entries(note: dict) -> list[str]:
+def _entries(note: dict) -> list[list]:
     """One line per session that names something, at most ``SESSIONS_SHOWN``,
     then "and N more"."""
     found = _found(note)
     out = [line for _n, line in found[:SESSIONS_SHOWN]]
     more = int(note.get("more") or 0) + len(found) - len(out)
     if out and more > 0:
-        out.append(f"and {more} more")
+        out.append([(None, f"and {more} more")])
     return out
 
 
-def lines(moment: str, note: dict) -> list[str]:
-    """The lines one notice adds under the header, or [] when it has nothing to say."""
+def _lines(moment: str, note: dict) -> list[list]:
+    """The fitted pieces of each line one notice adds under the header."""
     if moment == "session_start":
         body = _entries(note)
-        return ["Other sessions active in this repo in the last 60 minutes:"] + body if body else []
+        return [[(None, "Other sessions active in this repo in the last 60 minutes:")]] + body if body else []
     if moment in ("first_prompt", "brief_file"):
         body = _entries(note)
         if not body:
             return []
         source = "brief" if moment == "brief_file" else "prompt"
-        what = [g for g in (_group("ticket", "tickets", note.get("tickets"), " and "),
-                            _group("file", "files", note.get("files"), ", ")) if g]
-        pieces = [(False, f"Other sessions are working on what your {source} names")]
+        what = [g for g in (_group("ticket", "tickets", note.get("tickets"), " and ", "ticket"),
+                            _group("file", "files", note.get("files"), ", ", "file")) if g]
+        pieces = [(None, f"Other sessions are working on what your {source} names")]
         if what:
-            pieces += [(False, " (")] + _joined(what, ", ") + [(False, ")")]
-        return [_line(pieces + [(False, ":")])] + body
+            pieces += [(None, " (")] + _joined(what, ", ") + [(None, ")")]
+        return [_fitted(pieces + [(None, ":")])] + body
     if moment == "same_file":
         other = note.get("other") or {}
-        pieces = [(True, clean(note.get("file"))),
-                  (False, f" was edited {_ago(int(note.get('age_s') or 0) // 60)} by another session")]
+        pieces = [("file", clean(note.get("file"))),
+                  (None, f" was edited {_ago(int(note.get('age_s') or 0) // 60)} by another session")]
         if other.get("worktree"):
-            pieces += [(False, " in worktree "), (True, clean(other["worktree"]))]
-        extra = [g for g in ([(False, "branch "), (True, clean(other["branch"]))] if other.get("branch") else [],
-                             _group("ticket", "tickets", other.get("tickets"), " and ")) if g]
+            pieces += [(None, " in worktree "), ("worktree", clean(other["worktree"]))]
+        extra = [g for g in ([(None, "branch "), ("branch", clean(other["branch"]))] if other.get("branch") else [],
+                             _group("ticket", "tickets", other.get("tickets"), " and ", "ticket")) if g]
         if extra:
-            pieces += [(False, " (")] + _joined(extra, ", ") + [(False, ")")]
-        return [_line(pieces + [(False, ".")])]
+            pieces += [(None, " (")] + _joined(extra, ", ") + [(None, ")")]
+        return [_fitted(pieces + [(None, ".")])]
     return []
+
+
+def lines(moment: str, note: dict) -> list[str]:
+    """The lines one notice adds under the header, or [] when it has nothing to say."""
+    return [_text(line) for line in _lines(moment, note)]
+
+
+def displayed(moment: str, note: dict) -> list[tuple[str, str]]:
+    """``(kind, value as shown)`` for each worktree, branch, ticket and file the
+    text of ``lines(moment, note)`` shows, in the order it shows them."""
+    return [(kind, text) for line in _lines(moment, note) for kind, text in line if kind in NAME_KINDS]
 
 
 def assemble(parts: list[list[str]]) -> tuple[str | None, list[int]]:

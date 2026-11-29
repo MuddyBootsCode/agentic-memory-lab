@@ -888,6 +888,37 @@ class TestNotice:
     def test_an_unknown_moment_says_nothing(self):
         assert notice.lines("something_else", {"sessions": [ONE]}) == []
 
+    def test_displayed_names_the_values_the_text_shows(self):
+        """MUD-872 Codex run 2: ``displayed`` and ``lines`` share one code path.
+        Every value it returns occurs in the text, after the list limits and
+        the cuts, and the text is the one the exact-text checks above pin."""
+        long = "agent/abc-101-measure-the-notices-shown"
+        crowded = {"worktree": "alpha", "branch": long, "tickets": ["ABC-101", "ABC-102", "ABC-103", "ABC-104"],
+                   "seen_min": 4, "files": [f"src/measure/module_{n}_notices.py" for n in range(3)]}
+        elsewhere = {"repo": "other", "worktree": "other", "branch": "abc-101-elsewhere", "tickets": ["ABC-101"],
+                     "seen_min": 2}
+        cases = [("session_start", {"sessions": [ONE, {"worktree": "b", "seen_min": 0}], "more": 2}),
+                 ("first_prompt", {"tickets": ["ABC-101", "ABC-102"], "files": ["src/app.py"], "sessions": [ONE]}),
+                 ("brief_file", {"tickets": [], "files": ["a.py", "b.py"], "sessions": [ONE]}),
+                 ("first_prompt", {"tickets": ["ABC-101"], "files": [], "sessions": [elsewhere]}),
+                 ("same_file", {"repo": "proj", "file": "src/app.py", "age_s": 125, "at": "read", "other": ONE}),
+                 ("first_prompt", {"tickets": [], "files": ["x" * 101 + f"/f{n:02d}.py" for n in range(12)],
+                                   "sessions": [ONE]}),
+                 ("session_start", {"sessions": [crowded]})]
+        for moment, note in cases:
+            text = "\n".join(notice.lines(moment, note))
+            shown = notice.displayed(moment, note)
+            assert shown and all(value in text for _kind, value in shown), moment
+            assert {kind for kind, _value in shown} <= {"worktree", "branch", "ticket", "file"}
+        assert notice.displayed(*cases[0]) == [("worktree", "a"), ("branch", "agent/abc-101-a"), ("ticket", "ABC-101"),
+                                               ("file", "src/app.py"), ("worktree", "b")]
+        assert ("worktree", "other") in notice.displayed(*cases[3]) and "other" not in [
+            v for k, v in notice.displayed(*cases[3]) if k != "worktree"]
+        got = notice.displayed(*cases[-1])
+        assert [v for k, v in got if k == "ticket"] == ["ABC-101", "ABC-102", "ABC-103"]
+        (branch,) = [v for k, v in got if k == "branch"]
+        assert branch.startswith(notice.CUT) and long.endswith(branch[len(notice.CUT):])
+
     def test_a_value_is_cleaned_and_cut(self):
         assert notice.clean("a\nb\tc\x00d   e") == "a b c d e"
         assert len(notice.clean("x" * 300)) == 120

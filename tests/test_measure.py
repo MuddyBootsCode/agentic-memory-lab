@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from swarm_memory import observe, store
+from swarm_memory import notice, observe, store
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(__file__)), "experiments", "measure"))
 
@@ -328,18 +328,18 @@ class TestRecompute:
         got = [(n.session, n.listed, n.asked, n.names["ticket"]) for n in pick(run(db, projects), kind="holders")]
         assert got == [("s3", ["s1"], {"ABC-101"}, {"ABC-101"})]
 
-    def test_the_names_of_a_recomputed_roster_entry_equal_the_as_built_detail(self, db, alpha, beta, projects):
+    def test_a_recomputed_roster_renders_the_text_of_the_as_built_detail(self, db, alpha, beta, projects):
+        """For a session that stayed in one checkout, the detail the recompute
+        builds renders to the text the hook's own detail renders to."""
         start(db, "s1", alpha, T)
         edit(db, "s1", alpha, T + MIN, alpha / "src" / "app.py", "t1")
         start(db, "s2", beta, T + 4 * MIN)
         ((_sid, ts, records, _k, detail),) = logged_rows(db, "session_start")
-        (shown,) = json.loads(detail)["sessions"]
-        expected = {"worktree": {shown["worktree"]}, "branch": {shown["branch"]}, "ticket": set(shown["tickets"]),
-                    "file": set(shown["files"])}
         forget(db)
         old_row(db, ts, "s2", "session_start", json.loads(records), {"repo": "proj", "source": "startup"})
         (n,) = pick(run(db, projects), kind="roster", session="s2")
-        assert n.source == "recomputed" and n.names == expected == NAMES_ALPHA
+        assert n.source == "recomputed" and n.names == NAMES_ALPHA
+        assert notice.lines("session_start", n.detail) == notice.lines("session_start", json.loads(detail))
 
     def test_the_recompute_check_counts_logged_recomputed_and_both(self, db, alpha, beta, projects):
         """Same file by triple. Roster one-sided: of each as-built row's listed
@@ -474,6 +474,56 @@ class TestWindowAndMention:
                    human("s2", S2 + MIN, "second"))
         (n,) = pick(run(db, projects), kind="roster")
         assert (n.window, n.mention_first) == ("read", set())
+
+    def test_a_ticket_the_text_does_not_show_is_no_mention(self, db, alpha, beta, projects):
+        """MUD-872 Codex run 2: the fourth ticket is "and 1 more" in the text."""
+        n = crafted_roster(db, alpha, beta, projects, "ABC-104 is open")
+        assert (n.mention, n.mention_first) == (set(), set())
+        assert said_again(db, projects, "ABC-103 is open").mention_first == {"ticket"}
+
+    def test_a_branch_shown_cut_is_found_by_its_tail_or_its_full_name(self, db, alpha, beta, projects):
+        """MUD-872 Codex run 2: an agent that repeats a shown name repeats the
+        cut form. A branch with another ending is not the one shown."""
+        tail = shown_tail()
+        assert crafted_roster(db, alpha, beta, projects, f"on {tail} now").mention_first == {"branch"}
+        assert said_again(db, projects, f"on {LONG} now").mention_first == {"branch"}
+        assert said_again(db, projects, f"on {LONG}-v2 now").mention_first == set()
+
+    def test_the_sessions_own_branch_shown_cut_is_left_out_under_d28(self, db, alpha, beta, projects):
+        git("-C", str(beta), "checkout", "-q", "-b", LONG)
+        n = crafted_roster(db, alpha, beta, projects, f"on {shown_tail()} now")
+        assert (n.mention, n.mention_first) == (set(), {"branch"})
+
+
+LONG = "agent/abc-101-measure-the-notices-shown"
+CROWDED = {"worktree": "alpha", "branch": LONG, "tickets": ["ABC-101", "ABC-102", "ABC-103", "ABC-104"],
+           "seen_min": 4, "files": [f"src/measure/module_{n}_notices.py" for n in range(3)]}
+
+
+def shown_tail():
+    """The tail of the branch as a roster line with CROWDED shows it, cut."""
+    line = notice.lines("session_start", {"sessions": [CROWDED]})[1]
+    value = re.search(r"branch (\S+),", line).group(1)
+    assert value.startswith(notice.CUT) and LONG.endswith(value[len(notice.CUT):])
+    return value[len(notice.CUT):]
+
+
+def crafted_roster(db, alpha, beta, projects, words):
+    """An as-built roster row for s2 at T+1 min that lists s1 as CROWDED, and
+    an answer of s2 that says ``words``."""
+    start(db, "s1", alpha, T)
+    start(db, "s2", beta, T + MIN)
+    forget(db)
+    old_row(db, T + MIN, "s2", "session_start", [rid(db, "s1")],
+            {"source": "startup", "repo": "proj", "sessions": [CROWDED]})
+    return said_again(db, projects, words)
+
+
+def said_again(db, projects, words):
+    """The roster notice of ``crafted_roster``, with s2's answer now ``words``."""
+    transcript(projects, "s2", agent("s2", T + MIN + 5, said(words)))
+    (n,) = pick(run(db, projects), kind="roster")
+    return n
 
 
 def answered(projects, sid, ts, words="ok"):
