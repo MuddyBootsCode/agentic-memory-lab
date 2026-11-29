@@ -127,6 +127,26 @@ def ticket_keys(db: str) -> tuple:
     return rules.parse_ticket_keys(data.get("ticket_keys") if isinstance(data, dict) else None)
 
 
+DELIVER_SWITCHES = ("roster", "holders", "same_file")
+
+
+def deliver(db: str) -> frozenset:
+    """The notices switched on in the config beside the store (MUD-865 D26),
+    such as ``{"deliver": {"roster": true}}``. A notice is on only when its
+    switch is the JSON value true. A missing file, a missing key or anything
+    else leaves every notice off. The file is read on every hook call, so a
+    change applies at once."""
+    try:
+        with open(config_path(db), encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return frozenset()
+    switches = data.get("deliver") if isinstance(data, dict) else None
+    if not isinstance(switches, dict):
+        return frozenset()
+    return frozenset(name for name in DELIVER_SWITCHES if switches.get(name) is True)
+
+
 KEY_BYTES = 32
 
 

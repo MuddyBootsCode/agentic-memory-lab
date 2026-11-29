@@ -178,6 +178,24 @@ class TestTicketKeys:
         assert links(bare, rid, "ticket") == [] and "ticket_from" not in json.loads(info)
 
 
+class TestSwitches:
+    """MUD-865 D26: each notice has its own switch beside the store, off unless it is true."""
+
+    def test_a_notice_is_on_only_when_its_switch_is_true(self, tmp_path):
+        store_path = str(tmp_path / "observe.sqlite3")
+        cfg = tmp_path / "config.json"
+        assert store.deliver(store_path) == frozenset()
+        cfg.write_text('{"ticket_keys": ["ABC"]}')
+        assert store.deliver(store_path) == frozenset()
+        cfg.write_text('{"deliver": {"roster": true, "holders": false, "same_file": "yes", "other": true}}')
+        assert store.deliver(store_path) == frozenset({"roster"})
+        cfg.write_text('{"deliver": {"roster": true, "holders": true, "same_file": true}}')
+        assert store.deliver(store_path) == frozenset({"roster", "holders", "same_file"})
+        for bad in ('{"deliver": true}', '{"deliver": ["roster"]}', "not json", "[]"):
+            cfg.write_text(bad)
+            assert store.deliver(store_path) == frozenset(), bad
+
+
 class TestReplayParity:
     """The hook's copies of the replay rules must give the replay's answers."""
 
