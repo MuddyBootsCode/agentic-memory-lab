@@ -495,6 +495,18 @@ class TestWouldDeliver:
         start(db, "s3", a, T + 13 * MIN)
         assert [d[0] for d in delivered(db, "session_start")] == ["s2"]
 
+    def test_the_session_the_roster_is_for_is_placed_by_the_same_rule(self, db, repo):
+        """Codex run 3: other sessions were placed by their latest edit, the
+        calling session by its cwd alone. s1 works in b by path from a."""
+        a, b = wt(repo, "a"), wt(repo, "b")
+        start(db, "s1", a, T)
+        edit(db, "s1", a, T + MIN, b / "src" / "app.py", "t1")
+        start(db, "p-a", a, T + 2 * MIN)
+        start(db, "p-b", b, T + 2 * MIN)
+        start(db, "s1", a, T + 10 * MIN, source="compact")
+        assert [d[3]["sessions"] for d in delivered(db, "session_start") if d[0] == "s1"] == [[
+            {"worktree": "a", "seen_min": 8, "branch": "agent/abc-101-a", "tickets": ["ABC-101"]}]]
+
     def test_a_read_in_another_checkout_does_not_move_a_session_from_its_cwd(self, db, repo):
         """Reading a file elsewhere is not working there. Shell calls leave no
         activity, so a read would keep a session placed away from its cwd."""

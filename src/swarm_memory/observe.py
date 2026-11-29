@@ -35,8 +35,10 @@ same line of work. A session is working in the checkout its cwd is in
 cwd got there: then it is working where its latest edit was. A read elsewhere
 does not move it. With its cwd outside any repo it is working where its
 latest file activity or failure in the last 60 minutes was. With neither it
-has no known worktree, so it counts only while seen in the last 5 minutes. For a
-file, the worktree compared is the one its edit was made in. Each row's detail
+has no known worktree, so it counts only while seen in the last 5 minutes. The
+same rule places the session a roster or a ticket lookup is for. For a file,
+the worktree the file was found in is compared with the one the other
+session's edit was made in. Each row's detail
 lists at most five sessions, then a count of the rest, and shows of each (D25)
 the folder of the worktree it is working in, minutes since it was last seen,
 and up to three files it edited in this repo in the last 60 minutes. Its
@@ -258,6 +260,15 @@ def _worktree_now(con, sid: str, session_rid: int, info: dict, since: float) -> 
     return row[0] if row else None
 
 
+def _caller_worktree(con, call: Call, rid: int, loc, ts: float) -> str | None:
+    """Where the calling session is working, by the rule that places every
+    other session (``_ensure_session`` has just written its ``info.at``), else
+    the checkout its cwd is in."""
+    row = con.execute("SELECT info FROM record WHERE id = ?", (rid,)).fetchone()
+    info = json.loads(row[0]) if row and row[0] else {}
+    return _worktree_now(con, call.sid, rid, info, ts - WINDOW_S) or (os.path.realpath(loc[2]) if loc else None)
+
+
 def _counts_as_other(my_worktree, other_worktree, other_seen, other_status, ts: float) -> bool:
     """D24: another agent is a session whose work is in another worktree, or
     one in the same worktree that was seen in the last five minutes. A session
@@ -324,7 +335,7 @@ def _on_session_start(con, call: Call, session, ts: float) -> dict:
     detail = {"source": source}
     if loc is None:
         return detail
-    mine = os.path.realpath(loc[2])
+    mine = _caller_worktree(con, call, rid, loc, ts)
     rows = con.execute(
         "SELECT r.id, r.session_id, r.ts_end, r.status, r.info FROM record r WHERE r.kind = 'session'"
         " AND r.ts_end >= ? AND r.session_id != ? AND r.status != 'ended'"
@@ -357,7 +368,7 @@ def _on_prompt(con, call: Call, session, ts: float) -> dict:
     prompt = call.payload.get("prompt")
     prompt = prompt if isinstance(prompt, str) else ""
     bases = [b for b in (call.cwd, loc[2] if loc else None) if b]
-    mine = os.path.realpath(loc[2]) if loc else None
+    mine = _caller_worktree(con, call, rid, loc, ts)
     repo_key = loc[0] if loc else None
     detail = {"first": True, **_holders(con, call, rid, prompt, bases, ts, "first_prompt", "prompt", mine, repo_key)}
     here = next((p for p in (os.path.join(call.cwd, n) for n in BRIEF_FILES) if call.cwd and os.path.isfile(p)), None)
@@ -490,8 +501,10 @@ def _on_tool_success(con, call: Call, session, ts: float) -> dict:
             _same_file(con, call, desc, ts)
     read = next((os.path.join(wt, rel) for _k, _n, wt, rel in desc["files"]
                  if desc["action"] == "read" and os.path.basename(rel) in BRIEF_FILES), None)
-    return {"activity": made, "files": len(desc["files"]),
-            **_brief(con, call, rid, read, ts, os.path.realpath(loc[2]) if loc else None, loc[0] if loc else None)}
+    # Placing the caller costs a query, so only a brief read pays for it.
+    brief = _brief(con, call, rid, read, ts, _caller_worktree(con, call, rid, loc, ts),
+                   loc[0] if loc else None) if read else {}
+    return {"activity": made, "files": len(desc["files"]), **brief}
 
 
 def _same_file(con, call: Call, desc: dict, ts: float) -> None:
