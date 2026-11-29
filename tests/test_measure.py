@@ -727,7 +727,44 @@ def sampled(path):
     return re.findall(r"session (\S+)\n", path.read_text())
 
 
+def no_git_config(monkeypatch):
+    """The script's own git calls read no user or system config."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", "/dev/null")
+
+
 class TestSample:
+    def test_a_sample_git_would_not_ignore_is_not_written(self, db, alpha, beta, projects, repo, capsys, monkeypatch):
+        """MUD-872 Codex run 1: the out folder's own .gitignore covers the
+        results file but not the sample, so a plain git add would stage
+        transcript text. No sample is written, one line says why, and the run
+        exits 2 after the table and the results file. With *.md ignored too,
+        the sample is written."""
+        no_git_config(monkeypatch)
+        delivered_rosters(db, alpha, beta, T, 2)
+        own = repo / "own"
+        own.mkdir()
+        (own / ".gitignore").write_text("*.json\n")
+        argv = ["--db", db, "--projects", str(projects), "--out", str(own), "--sample", "1"]
+        code = measure.main(argv, now=T + 2 * HOUR)
+        out, err = capsys.readouterr()
+        assert code == 2 and "| roster | after | 2 |" in out and list(own.glob("measure-*.json"))
+        assert not list(own.glob("sample-*.md")) and len(err.splitlines()) == 1 and str(own / "sample-") in err
+        (own / ".gitignore").write_text("*.json\n*.md\n")
+        assert measure.main(argv, now=T + 2 * HOUR) == 0 and len(list(own.glob("sample-*.md"))) == 1
+
+    def test_a_sample_outside_any_repo_is_written_with_or_without_git(self, db, alpha, beta, projects, tmp_path,
+                                                                     capsys, monkeypatch):
+        no_git_config(monkeypatch)
+        delivered_rosters(db, alpha, beta, T, 2)
+        empty = tmp_path / "empty-bin"
+        empty.mkdir()
+        for folder, path in (("out", os.environ["PATH"]), ("no-git", str(empty))):
+            monkeypatch.setenv("PATH", path)
+            code, _out = cli(capsys, "--db", db, "--projects", str(projects), "--out", str(tmp_path / folder),
+                             "--sample", "1", now=T + 2 * HOUR)
+            assert code == 0 and len(list((tmp_path / folder).glob("sample-*.md"))) == 1, folder
+
     def test_ten_of_twelve_are_sampled_and_a_second_run_samples_the_same_ten(self, db, alpha, beta, projects,
                                                                             tmp_path, capsys):
         delivered_rosters(db, alpha, beta, T, 12)

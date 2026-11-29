@@ -105,8 +105,9 @@ Action, from the receiving session's activity records, subagents included
 * Same file: no edit of the file in the 30 minutes after T, or a read of the
   file in the other session's worktree after T and before the next edit.
 * Roster and holders: with F the non-brief files the listed sessions (the five
-  or fewer the notice shows) edited in the 60 minutes up to T, no edit of a file of F in the 60 minutes after T. As
-  first written that is true when F is empty. Under D29 (proposed) an empty F
+  or fewer the notice shows) edited in the 60 minutes up to T, no edit of a
+  file of F in the 60 minutes after T. As first written that is true when F is
+  empty. Under D29 (proposed) an empty F
   makes the action not possible, and it does not count.
 
 Reaction, pending and measured
@@ -125,7 +126,11 @@ transcript text, to ``sample-<date>.md`` in the ignored results folder: up to N
 delivered notices of each kind from the last 7 days, chosen with
 ``random.Random(<ISO year>-W<ISO week>)``, so every run in one week picks the
 same ones. The out folder gets a ``.gitignore`` holding ``*`` when it has none,
-so nothing written there is tracked, wherever the folder is.
+so nothing written there is tracked, wherever the folder is. Before it writes a
+sample the script asks git: when the out folder is in a work tree and
+``git check-ignore`` says the sample's path is not ignored (or is tracked),
+it writes no sample, prints one line saying so and exits 2, after the table and
+the results file. Outside a work tree, or with no git, the sample is written.
 """
 
 from __future__ import annotations
@@ -138,6 +143,7 @@ import os
 import random
 import re
 import sqlite3
+import subprocess
 import sys
 import time
 import urllib.parse
@@ -873,10 +879,26 @@ SAMPLE_DAYS = 7
 SAMPLE_CUT = 4000  # characters kept of each prompt and each piece of assistant text
 
 
+class SampleNotIgnored(Exception):
+    """git would track the sample in the out folder."""
+
+
+def _git_would_track(path: str) -> bool:
+    """Whether ``git check-ignore`` says ``path`` is in a work tree and not
+    ignored: exit 1, as for a tracked file too. Exit 0 is ignored, 128 is not in
+    a work tree, and with no git nothing could stage it."""
+    try:
+        done = subprocess.run(["git", "-C", os.path.dirname(path), "check-ignore", "-q", path],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except FileNotFoundError:
+        return False
+    return done.returncode == 1
+
+
 def write_sample(res: Result, out: str, size: int, now: float) -> str | None:
     """For the hand reading of confusion: up to ``size`` delivered notices of
     each kind from the last 7 days, the same ones for every run in one ISO week.
-    It holds transcript text, so it goes only to the ignored results folder.
+    It holds transcript text, so it is written only where git ignores it.
     None when there is no delivered notice to sample."""
     recent = [n for n in res.notices if n.period == "after" and n.ts >= now - SAMPLE_DAYS * 86400]
     if not recent:
@@ -904,6 +926,9 @@ def write_sample(res: Result, out: str, size: int, now: float) -> str | None:
                     lines.append(f"- assistant: {value[:SAMPLE_CUT]}" if what == "text" else f"- tool: {value}")
             lines.append("")
     path = os.path.join(out, f"sample-{_utc(now, '%Y-%m-%d')}.md")
+    if _git_would_track(path):
+        raise SampleNotIgnored(f"No sample written: {path} would hold transcript text, and git does not ignore it"
+                               " there. Ignore it in the folder's .gitignore, or choose another --out.")
     with open(path, "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines))
     return path
@@ -944,7 +969,11 @@ def main(argv=None, now=None) -> int:
         json.dump(results(res, now), fh, indent=1, sort_keys=True)
     print(f"\nResults file: {path}")
     if args.sample is not None:
-        sample = write_sample(res, args.out, args.sample, now)
+        try:
+            sample = write_sample(res, args.out, args.sample, now)
+        except SampleNotIgnored as exc:
+            print(exc, file=sys.stderr)
+            return 2
         print(f"Sample file: {sample}" if sample else "No delivered notice in the last 7 days, so no sample was written.")
     return 0
 
