@@ -164,19 +164,24 @@ class TestNoticesFromTheStore:
         assert (n.period, n.source, n.session, n.ts) == ("after", "delivered", "s2", T + 2 * MIN)
         assert n.names == NAMES_ALPHA
 
-    def test_a_same_file_notice_delivered_at_a_later_read_takes_its_names_from_the_logged_row(
+    def test_a_same_file_notice_delivered_at_a_later_read_takes_the_names_its_text_showed(
             self, db, alpha, beta, projects):
-        """The retry rebuilt the text with the branch s1 moved to, but the
-        names come from the row that logged the pair."""
+        """The retry rebuilt the text with the branch s1 moved to. The names are
+        that text's, from the delivered row, so the branch as logged, which s2
+        was never shown, is not found as a mention."""
         edit(db, "s1", alpha, T, alpha / "src" / "app.py", "t1")
         read(db, "s2", beta, T + 2 * MIN, beta / "src" / "app.py", "t2")
         git("-C", str(alpha), "checkout", "-q", "-b", "agent/abc-103-gamma")
         tool(db, "s1", alpha, T + 2.5 * MIN, "Bash", {"command": "ls"}, "t3")
         switch_on(db, "same_file")
         read(db, "s2", beta, T + 3 * MIN, beta / "src" / "app.py", "t4")
+        transcript(projects, "s2", agent("s2", T + 3 * MIN + 5, said("agent/abc-101-alpha is still open")))
         (n,) = pick(run(db, projects), kind="same_file", period="after")
         assert (n.source, n.ts) == ("delivered", T + 3 * MIN)
-        assert n.names["branch"] == {"agent/abc-101-alpha"} and n.names["ticket"] == {"ABC-101"}
+        assert n.names["branch"] == {"agent/abc-103-gamma"} and n.mention == n.mention_first == set()
+        write(db, "UPDATE event SET detail = json_remove(detail, '$.shown') WHERE kind = 'delivered'")
+        (n,) = pick(run(db, projects), kind="same_file", period="after")
+        assert n.names["branch"] == {"agent/abc-101-alpha"}, "a row without shown falls back to the logged row"
 
     def test_with_every_switch_off_the_as_built_rows_are_before_logged_notices(self, db, alpha, beta, projects):
         edit(db, "s1", alpha, T, alpha / "src" / "app.py", "t1")

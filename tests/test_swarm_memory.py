@@ -1110,6 +1110,25 @@ class TestDelivery:
         assert said(db, "PostToolUse", "s2", b, T + 4 * MIN, tool_use_id="t4", **read) is None
         assert len(delivered(db, "same_file")) == 1 and len(sent(db)) == 1
 
+    def test_a_same_file_notice_delivered_later_keeps_the_names_its_text_showed(self, db, repo):
+        """MUD-872 Codex run 1: the pair is logged with the switch off, the other
+        session moves to another branch, and the notice is delivered at a later
+        read from a detail rebuilt then. The delivered row keeps that detail as
+        ``shown``. The would_deliver row keeps the names as they were logged."""
+        a, b = wt(repo, "a"), wt(repo, "b")
+        edit(db, "s1", a, T, a / "src" / "app.py", "t1")
+        read = {"tool_name": "Read", "tool_input": {"file_path": str(b / "src" / "app.py")}, "tool_response": {}}
+        assert said(db, "PostToolUse", "s2", b, T + 2 * MIN, tool_use_id="t2", **read) is None
+        git("-C", str(a), "checkout", "-q", "-b", "agent/abc-103-gamma")
+        tool_ok(db, "s1", a, T + 2.5 * MIN, "Bash", {"command": "ls"}, "t3")
+        switch_on(db, "same_file")
+        text = said(db, "PostToolUse", "s2", b, T + 3 * MIN, tool_use_id="t4", **read)
+        ((_, _, _, logged),) = delivered(db, "same_file")
+        ((_, _, _, _, detail),) = sent(db)
+        assert "branch agent/abc-103-gamma" in text and logged["other"]["branch"] == "agent/abc-101-a"
+        assert detail["chars"] == len(text) and detail["shown"]["other"]["branch"] == "agent/abc-103-gamma"
+        assert notice.assemble([notice.lines("same_file", detail["shown"])])[0] == text
+
     def test_with_the_switch_off_a_logged_pair_costs_no_more_lookups(self, db, repo, monkeypatch):
         """Three reads with the switch off: one would_deliver row, nothing
         delivered, and after the first read the other session is not looked

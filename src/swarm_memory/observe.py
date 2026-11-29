@@ -106,7 +106,12 @@ the sessions its text lists: a session's own record when it is on a roster or
 holds a named ticket, its edits of the named files when it matched a file, and
 the other session's edit for a same-file notice. A session the text leaves
 out, past five or naming nothing, is not in it; the ``would_deliver`` row
-keeps every match. The text itself is not stored. A render that fails offers
+keeps every match. A same-file notice can be delivered at a later read or edit
+than the one that logged it, from a detail rebuilt then, so its ``delivered``
+row also holds that detail as ``shown``: the names the text showed, which the
+store already keeps. A roster or holders notice is delivered in the call that
+logged it, so its ``would_deliver`` row holds what it showed. The text itself
+is not stored. A render that fails offers
 nothing, logs a ``hook_error`` with the exception's type, and keeps everything
 the call observed.
 
@@ -207,7 +212,11 @@ def _render(call: Call) -> tuple[str | None, list]:
             parts.append(part)
             # The records of the sessions the text lists, and no others.
             records = sorted({r for n in notice.listed(moment, detail) if n < len(per_session) for r in per_session[n]})
-            notices.append((moment, records, key))
+            # A same-file notice can be delivered at a later call than the one that
+            # logged it, from a detail rebuilt then, so it keeps the detail it was
+            # rendered from. A roster or holders notice is delivered in the call
+            # that logged it, and its would_deliver row holds that detail.
+            notices.append((moment, records, key, detail if moment == "same_file" else None))
     text, included = notice.assemble(parts)
     return text, [notices[n] for n in included]
 
@@ -221,7 +230,9 @@ def output(hook, text) -> str | None:
 
 class Delivery:
     """The notices one hook call offers: ``out``, the JSON the hook prints, and
-    what ``confirm`` logs once the hook has written and flushed it."""
+    what ``confirm`` logs once the hook has written and flushed it. ``kept``
+    holds (moment, records, dedupe key, shown) per notice, where ``shown`` is
+    the detail a same-file notice was rendered from, else None."""
 
     def __init__(self, call: Call, ts: float, out: str, chars: int, kept: list):
         self.out = out
@@ -239,11 +250,13 @@ def confirm(delivery: Delivery) -> None:
         try:
             store.begin(con)
             try:
-                for moment, records, key in delivery.kept:
-                    # The text itself is not stored: its length, and which records it named.
+                for moment, records, key, shown in delivery.kept:
+                    # The text itself is not stored: its length, which records it named,
+                    # and for a same-file notice the names it showed.
+                    detail = {"chars": delivery.chars, "shown": shown} if shown else {"chars": delivery.chars}
                     store.log_event(con, "delivered", delivery.ts, hook=delivery.hook, session_id=delivery.session_id,
                                     agent_id=delivery.agent_id, tool=delivery.tool, moment=moment, records=records,
-                                    dedupe=f"delivered|{key}" if key else None, detail={"chars": delivery.chars})
+                                    dedupe=f"delivered|{key}" if key else None, detail=detail)
                 con.execute("COMMIT")
             except BaseException:
                 con.execute("ROLLBACK")

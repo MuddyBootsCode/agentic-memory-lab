@@ -17,10 +17,14 @@ Kinds and sources
 
 * ``roster`` is the ``session_start`` moment, ``holders`` the ``first_prompt``
   and ``brief_file`` moments, ``same_file`` the ``same_file`` moment.
-* After: every ``delivered`` event. Its names come from the ``would_deliver``
-  row it belongs to: for ``same_file`` the row whose dedupe key is the
-  delivered row's without ``delivered|``, otherwise the row with the same
-  session, moment and time.
+* After: every ``delivered`` event. A same-file notice can be delivered at a
+  later read or edit than the one that logged it, from a detail rebuilt then,
+  so its names come from the delivered row's ``shown``, the detail its text
+  was rendered from. A delivered same-file row without ``shown`` falls back to
+  the row whose dedupe key is the delivered row's without ``delivered|``. A
+  roster or holders notice is delivered in the call that logged it, so its
+  names come from the ``would_deliver`` row with the same session, moment and
+  time.
 * A kind's switch-on time is the time of its first ``delivered`` row, or never.
 * Before, logged: ``would_deliver`` rows in the as-built shape (moment
   ``same_file``, or a roster or holders row whose detail has ``sessions``)
@@ -413,13 +417,14 @@ def from_rows(st: Store, recomputed_triples=frozenset()) -> tuple[list, dict]:
     by_dedupe = {e[8]: e for e in would if e[8]}
     by_call = {(e[4], e[6], e[1]): e for e in would}
     out = []
-    for _eid, ts, _k, _h, sid, agent, moment, records, dedupe, _detail in delivered:
+    for _eid, ts, _k, _h, sid, agent, moment, records, dedupe, sent in delivered:
         kind = MOMENT_KIND.get(moment)
         if kind is None:
             continue
         row = by_dedupe.get(dedupe[len("delivered|"):]) if dedupe and dedupe.startswith("delivered|") else None
         row = row or by_call.get((sid, moment, ts))
-        detail = row[9] if row else {}
+        shown = sent.get("shown") if moment == "same_file" else None
+        detail = shown if isinstance(shown, dict) else row[9] if row else {}
         out.append(_from_row(st, kind, "after", "delivered", ts, sid, agent, moment, records, detail))
     for _eid, ts, _k, _h, sid, agent, moment, records, dedupe, detail in as_built_rows(st):
         kind = MOMENT_KIND[moment]
