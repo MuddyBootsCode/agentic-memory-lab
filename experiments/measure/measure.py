@@ -87,10 +87,18 @@ agent is judged by ``observe._counts_as_other``, one rule and not a copy.
   matched), otherwise for a holder the tickets that matched, sorted, with the
   name of its one repo and its branch when it has worked in exactly one repo
   by T, and up to three non-brief files it edited in this repo in the last 60
-  minutes, most recent first. The branch is ``info.branch``, the one it
-  started on. A roster adds ``more``, holders add ``more`` and the row's
-  tickets and files, and a same-file notice is ``file``, ``age_s`` and
-  ``other``.
+  minutes, most recent first. A roster adds ``more``, holders add ``more`` and
+  the row's tickets and files, and a same-file notice is ``file``, ``age_s``
+  and ``other``.
+* The branch a rebuilt notice shows follows ``observe._shown``: the branch of
+  the checkout the session's cwd was in at T, and only when ``worktree_at`` is
+  that checkout. The store keeps no past cwd, so it comes from the session's
+  own transcript, whose records carry ``cwd`` and ``gitBranch``: its latest
+  record with a ``cwd`` at or before T, or with none its first after. The
+  checkout is the longest worktree the store knows that holds the real path of
+  that ``cwd``, and ``HEAD`` or no value is no branch. A session with no
+  transcript, or no record with a ``cwd``, shows ``info.branch``, the branch
+  it started on, and the recompute check counts those sessions.
 * A notice's names are what its text shows: ``notice.displayed`` of its
   detail, after the list limits and the shortening. A logged notice's detail is
   its row's, and so is a delivered roster or holders notice's. A delivered
@@ -98,7 +106,9 @@ agent is judged by ``observe._counts_as_other``, one rule and not a copy.
 * Recompute check, from the rules-live time: the same-file recompute is
   compared with the as-built rows by triple. The roster check is one-sided: of
   the sessions each as-built roster row names, how many also count under
-  ``worktree_at``, ``seen_at`` and ``ended_at`` at the row's time.
+  ``worktree_at``, ``seen_at`` and ``ended_at`` at the row's time. It also
+  says how many of the sessions rebuilt notices list were placed without a
+  transcript.
 
 The window read for a mention
 
@@ -249,9 +259,10 @@ class Notice:
 
 
 class Result:
-    def __init__(self, notices, rules_live, switch_on, check, span):
+    def __init__(self, notices, rules_live, switch_on, check, span, placed=(0, 0)):
         self.notices, self.rules_live, self.switch_on, self.check = notices, rules_live, switch_on, check
         self.span = span  # (first, last, count) of the store's observed hook calls
+        self.placed = placed  # (placed without a transcript, listed) over the sessions rebuilt notices list
 
 
 # ---------------------------------------------------------------- the store, read through SQLite
@@ -476,14 +487,26 @@ def as_built_rows(st: Store) -> list:
 
 # ---------------------------------------------------------------- the recompute
 
-def shown(st: Store, other, repo_key, ts, matched=None) -> dict:
+def _branch_shown(st: Store, places, other, ts, where) -> str | None:
+    """As in ``observe._shown``: the branch of the checkout the session's cwd
+    was in at ``ts``, only when the worktree shown, ``where``, is that checkout.
+    From its own transcript; with none, or no record with a ``cwd``, the
+    branch it started on (``info.branch``)."""
+    place = places.at(other, ts) if places is not None else None
+    if place is None:
+        return st.info(other).get("branch")
+    checkout, branch = place
+    return branch if checkout and checkout == where else None
+
+
+def shown(st: Store, other, repo_key, ts, matched=None, places=None) -> dict:
     """What a notice shows about another session, in the shape of ``observe._shown``."""
     where, seen = st.worktree_at(other, ts), st.seen_at(other, ts)
     out = {"worktree": os.path.basename(where) if where else None,
            "seen_min": max(0, int((ts - seen) // 60)) if seen is not None else None}
     repos = {key for _t, key in st.session_links(other, "repo", ts)}
     if repo_key and repos == {repo_key}:
-        out["branch"] = st.info(other).get("branch")
+        out["branch"] = _branch_shown(st, places, other, ts, where)
         prefix = repo_key + "::"
         tickets = [key[len(prefix):] for _t, key in st.session_links(other, "ticket_in", ts) if key.startswith(prefix)]
         out["tickets"] = sorted(tickets or [key for _t, key in st.session_links(other, "ticket", ts)])
@@ -493,7 +516,7 @@ def shown(st: Store, other, repo_key, ts, matched=None) -> dict:
         out["tickets"] = sorted(matched)
         if len(repos) == 1:
             out["repo"] = rules.repo_name(next(iter(repos)))
-            out["branch"] = st.info(other).get("branch")
+            out["branch"] = _branch_shown(st, places, other, ts, where)
     if repo_key:
         files = []
         for a in reversed(st._recent(other, ts)):
@@ -504,7 +527,7 @@ def shown(st: Store, other, repo_key, ts, matched=None) -> dict:
     return out
 
 
-def recompute_same_file(st: Store, lo: float, hi: float) -> list:
+def recompute_same_file(st: Store, lo: float, hi: float, places=None) -> list:
     out, done = [], set()
     for a in st.acts:
         if not (lo <= a.ts < hi) or a.kind != "activity" or not a.file or a.brief:
@@ -522,7 +545,8 @@ def recompute_same_file(st: Store, lo: float, hi: float) -> list:
                                         a.ts):
                 done.add((a.sid, a.file, other))
                 repo = a.file.rsplit("::", 1)[0]
-                detail = {"file": _rel(a.file), "age_s": round(a.ts - e.ts), "other": shown(st, other, repo, a.ts)}
+                detail = {"file": _rel(a.file), "age_s": round(a.ts - e.ts),
+                          "other": shown(st, other, repo, a.ts, places=places)}
                 out.append(Notice("same_file", "before", "recomputed", a.ts, a.sid, a.agent is not None, [other],
                                   _shown_names("same_file", detail), repo=repo, file=a.file,
                                   other_worktree=e.worktree, moment="same_file", detail=detail))
@@ -544,7 +568,7 @@ def _counts(st: Store, mine, other, ts) -> float | None:
     return None
 
 
-def recompute_roster(st: Store, hi: float) -> list:
+def recompute_roster(st: Store, hi: float, places=None) -> list:
     out = []
     for _eid, ts, kind, _h, sid, agent, moment, records, _k, detail in st.events:
         if kind != "would_deliver" or moment != "session_start" or _as_built(moment, detail) or ts >= hi:
@@ -557,7 +581,7 @@ def recompute_roster(st: Store, hi: float) -> list:
         listed = [other for _s, other in sorted(found)]
         if listed:
             repo = st.repo_at(sid, ts)
-            built = {"sessions": [shown(st, o, repo, ts) for o in listed[:SHOWN_LIMIT]]}
+            built = {"sessions": [shown(st, o, repo, ts, places=places) for o in listed[:SHOWN_LIMIT]]}
             if len(listed) > SHOWN_LIMIT:
                 built["more"] = len(listed) - SHOWN_LIMIT
             out.append(Notice("roster", "before", "recomputed", ts, sid, agent is not None, listed[:SHOWN_LIMIT],
@@ -565,7 +589,7 @@ def recompute_roster(st: Store, hi: float) -> list:
     return out
 
 
-def recompute_holders(st: Store, hi: float) -> list:
+def recompute_holders(st: Store, hi: float, places=None) -> list:
     out = []
     for _eid, ts, kind, _h, sid, agent, moment, records, _k, detail in st.events:
         if kind != "would_deliver" or MOMENT_KIND.get(moment) != "holders" or _as_built(moment, detail) or ts >= hi:
@@ -591,7 +615,7 @@ def recompute_holders(st: Store, hi: float) -> list:
             repo = st.repo_at(sid, ts)
             people = sorted(kept, key=rank.get)[:SHOWN_LIMIT]
             built = {"tickets": list(detail.get("tickets") or []), "files": list(detail.get("files") or []),
-                     "sessions": [shown(st, o, repo, ts, matched=kept[o]) for o in people]}
+                     "sessions": [shown(st, o, repo, ts, matched=kept[o], places=places) for o in people]}
             if len(kept) > len(people):
                 built["more"] = len(kept) - len(people)
             asked = asked_tickets | set(detail.get("files") or [])
@@ -622,8 +646,9 @@ def recompute_check(st: Store, rules_live) -> dict:
 
 # ---------------------------------------------------------------- the window and the mention
 
-def transcripts(projects: str, sids) -> dict:
-    """The transcript files named by each session id, under any project folder."""
+def transcript_paths(projects: str) -> dict:
+    """The transcript files under the projects folder by session id: each
+    ``<session id>.jsonl`` in any project folder."""
     out = collections.defaultdict(list)
     try:
         folders = sorted(os.listdir(projects))
@@ -631,12 +656,67 @@ def transcripts(projects: str, sids) -> dict:
         return out
     for folder in folders:
         path = os.path.join(projects, folder)
-        if os.path.isdir(path):
-            for sid in sids:
-                candidate = os.path.join(path, f"{sid}.jsonl")
-                if os.path.isfile(candidate):
-                    out[sid].append(candidate)
+        try:
+            names = sorted(os.listdir(path)) if os.path.isdir(path) else []
+        except OSError:
+            continue
+        for name in names:
+            candidate = os.path.join(path, name)
+            if name.endswith(".jsonl") and os.path.isfile(candidate):
+                out[name[:-len(".jsonl")]].append(candidate)
     return out
+
+
+class Places:
+    """Each session's own transcript, read once, and where the session was at
+    a given time by it. The store keeps a session's present place only, and the
+    transcript's records carry ``cwd`` and ``gitBranch``."""
+
+    def __init__(self, st: Store, projects: str):
+        self.projects = projects
+        # The checkouts the store knows, longest first, so a nested worktree wins over the repo around it.
+        self.keys = sorted({key for links in st.links.values() for typ, key, _ts in links if typ == "worktree" and key},
+                           key=len, reverse=True)
+        self._paths = None
+        self._records: dict = {}
+        self._with_cwd: dict = {}
+
+    def records(self, sid) -> list | None:
+        """The session's own transcript records, or None when it has no transcript."""
+        if sid not in self._records:
+            if self._paths is None:
+                self._paths = transcript_paths(self.projects)
+            paths = self._paths.get(sid)
+            self._records[sid] = read_transcript(paths, sid) if paths else None
+        return self._records[sid]
+
+    def checkout(self, cwd: str) -> str | None:
+        """The longest checkout the store knows that is the real path of ``cwd`` or a parent of it."""
+        real = os.path.realpath(cwd)
+        return next((k for k in self.keys if real == k or real.startswith(k.rstrip(os.sep) + os.sep)), None)
+
+    def _placed_by(self, sid) -> tuple:
+        if sid not in self._with_cwd:
+            rows = [r for r in self.records(sid) or () if isinstance(r.get("cwd"), str) and r["cwd"]]
+            self._with_cwd[sid] = ([r["ts"] for r in rows], rows)
+        return self._with_cwd[sid]
+
+    def placed(self, sid) -> bool:
+        """Whether the session's transcript can place it: it has a record with a ``cwd``."""
+        return bool(self._placed_by(sid)[1])
+
+    def at(self, sid, ts) -> tuple | None:
+        """``(checkout, branch)`` of the session at ``ts``, by its latest record
+        with a ``cwd`` at or before ``ts``, or with none its first after.
+        ``HEAD`` or no value is no branch. None when the transcript cannot
+        place it."""
+        times, rows = self._placed_by(sid)
+        if not rows:
+            return None
+        n = bisect.bisect_right(times, ts)
+        record = rows[n - 1 if n else 0]
+        branch = record.get("branch")
+        return self.checkout(record["cwd"]), (branch if isinstance(branch, str) and branch and branch != "HEAD" else None)
 
 
 def read_transcript(paths, sid) -> list:
@@ -683,7 +763,7 @@ def read_transcript(paths, sid) -> list:
                             blocks.append(("text", b["text"]))
                         elif isinstance(b, dict) and b.get("type") == "tool_use":
                             blocks.append(("tool", b.get("name") or "tool"))
-                out.append({"ts": ts, "type": rec["type"], "branch": rec.get("gitBranch"),
+                out.append({"ts": ts, "type": rec["type"], "branch": rec.get("gitBranch"), "cwd": rec.get("cwd"),
                             "human": replay.human_prompt(rec) if rec["type"] == "user" else None, "blocks": blocks})
     out.sort(key=lambda r: r["ts"])
     return out
@@ -775,18 +855,17 @@ def mention(n: Notice, text: str, own: dict, repo_name) -> tuple[set, set]:
     return d28, first
 
 
-def read_windows(st: Store, notices, projects: str) -> None:
+def read_windows(st: Store, notices, places: Places) -> None:
     """Each notice's window and mentions, one session's transcript at a time."""
     by_session = collections.defaultdict(list)
     for n in notices:
         by_session[n.session].append(n)
-    paths = transcripts(projects, list(by_session))
     for sid, group in by_session.items():
-        if sid not in paths:
+        records = places.records(sid)
+        if records is None:
             for n in group:
                 n.window = "no transcript"
             continue
-        records = read_transcript(paths[sid], sid)
         for n in group:
             w = window(records, n.ts)
             if w is None:
@@ -870,15 +949,19 @@ def count(notices) -> dict:
 
 def measure(db: str, projects: str, now: float) -> Result:
     st = read_store(db)
+    places = Places(st, projects)
     built = as_built_rows(st)
     rules_live = min((e[1] for e in built), default=None)
     hi = rules_live if rules_live is not None else NEVER
-    recomputed = recompute_same_file(st, -NEVER, hi) + recompute_roster(st, hi) + recompute_holders(st, hi)
+    recomputed = (recompute_same_file(st, -NEVER, hi, places) + recompute_roster(st, hi, places)
+                  + recompute_holders(st, hi, places))
     triples = {(n.session, n.file, n.listed[0]) for n in recomputed if n.kind == "same_file"}
     notices, switch_on = from_rows(st, triples)
     notices += recomputed
     notices.sort(key=lambda n: (n.ts, KINDS.index(n.kind), n.session))
-    read_windows(st, notices, projects)
+    read_windows(st, notices, places)
+    listed = {o for n in recomputed for o in n.listed}
+    placed = (sum(not places.placed(o) for o in listed), len(listed))
     delivered_at = collections.defaultdict(list)  # session -> the times it was delivered a notice
     for e in st.events:
         if e[2] == "delivered" and e[4]:
@@ -887,7 +970,7 @@ def measure(db: str, projects: str, now: float) -> Result:
         judge(st, n, now, delivered_at)
     calls = [e[1] for e in st.events if e[2] == "observed"]
     span = (min(calls), max(calls), len(calls)) if calls else (None, None, 0)
-    return Result(notices, rules_live, switch_on, recompute_check(st, rules_live), span)
+    return Result(notices, rules_live, switch_on, recompute_check(st, rules_live), span, placed)
 
 
 # ---------------------------------------------------------------- the table, the results file, the command line
@@ -936,12 +1019,13 @@ def render(res: Result, now: float) -> str:
         lines.append("| " + " | ".join([kind, label] + [str(c[col]) for col in COLUMNS]) + " |")
     lines += ["", "Mentions by kind of name (D28 / as first written): "
               + ", ".join(f"{k} {a} / {b}" for k, (a, b) in mentions_by_kind(res).items())]
+    placed = f" Sessions placed without a transcript: {res.placed[0]} of {res.placed[1]}."
     if res.rules_live is None:
-        lines.append("Recompute check: no as-built rows yet.")
+        lines.append("Recompute check: no as-built rows yet." + placed)
     else:
         sf, ro = res.check["same_file"], res.check["roster"]
         lines.append(f"Recompute check since {_utc(res.rules_live)} UTC: same_file logged {sf[0]}, recomputed {sf[1]},"
-                     f" both {sf[2]}. roster listed sessions that also count: {ro[0]} of {ro[1]}.")
+                     f" both {sf[2]}. roster listed sessions that also count: {ro[0]} of {ro[1]}." + placed)
     return "\n".join(lines)
 
 
@@ -954,7 +1038,8 @@ def results(res: Result, now: float) -> dict:
             "counts": [{"kind": k, "period": label, **c} for k, label, c in table_rows(res)],
             "mentions_by_kind": {k: {"d28": a, "first_written": b} for k, (a, b) in mentions_by_kind(res).items()},
             "recompute_check": {"same_file": dict(zip(("logged", "recomputed", "both"), res.check["same_file"])),
-                                "roster": dict(zip(("also_count", "listed"), res.check["roster"]))},
+                                "roster": dict(zip(("also_count", "listed"), res.check["roster"])),
+                                "placed_without_transcript": dict(zip(("sessions", "listed"), res.placed))},
             "notices": [{"kind": n.kind, "period": n.period, "source": n.source, "ts": n.ts, "session": n.session,
                          "subagent": n.subagent, "window": n.window, "status": n.status,
                          "mention": sorted(n.mention), "mention_first": sorted(n.mention_first),

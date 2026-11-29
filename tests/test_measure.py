@@ -244,6 +244,17 @@ def forget(db):
     write(db, "DELETE FROM event WHERE kind = 'would_deliver'")
 
 
+def rebuilt_and_built(db, projects, sid="s2"):
+    """The text of the roster rebuilt for ``sid`` once its as-built row is
+    turned into an old-shape row, the text of that as-built row, and the run."""
+    ((_sid, ts, records, _k, detail),) = [r for r in logged_rows(db, "session_start") if r[0] == sid]
+    forget(db)
+    old_row(db, ts, sid, "session_start", json.loads(records), {"repo": "proj", "source": "startup"})
+    res = run(db, projects)
+    (n,) = pick(res, kind="roster", session=sid)
+    return notice.lines("session_start", n.detail), notice.lines("session_start", json.loads(detail)), res
+
+
 def six_holders(db, alpha):
     """Six sessions on alpha's branch, so each holds ABC-101. k0 starts first and
     is the only one that edits a file. k1 to k5 start a minute apart after it, so
@@ -367,6 +378,56 @@ class TestRecompute:
         (n,) = pick(run(db, projects), kind="holders")
         assert n.source == "recomputed" and notice.lines("first_prompt", n.detail) == text
         assert (n.mention, n.mention_first) == ({"ticket"}, {"ticket"})
+
+    def test_a_rebuilt_roster_shows_the_branch_the_other_session_was_on_by_its_transcript(self, db, alpha, beta,
+                                                                                           projects):
+        """MUD-872 Codex run 6: s1 switches branch in its worktree before the
+        notice. The hook shows the branch of the checkout s1's cwd was in at
+        that call, and s1's transcript records it, so the rebuilt text is the
+        hook's."""
+        start(db, "s1", alpha, T)
+        edit(db, "s1", alpha, T + MIN, alpha / "src" / "app.py", "t1")
+        git("-C", str(alpha), "checkout", "-q", "-b", "agent/abc-103-gamma")
+        tool(db, "s1", alpha, T + 2 * MIN, "Bash", {"command": "ls"}, "t2")
+        start(db, "s2", beta, S2)
+        transcript(projects, "s1",
+                   agent("s1", T + MIN + 1, said("editing"), cwd=str(alpha), gitBranch="agent/abc-101-alpha"),
+                   agent("s1", T + 2 * MIN + 1, said("switched"), cwd=str(alpha), gitBranch="agent/abc-103-gamma"))
+        rebuilt, built, _res = rebuilt_and_built(db, projects)
+        assert "branch agent/abc-103-gamma" in built[1] and rebuilt == built
+
+    def test_a_rebuilt_roster_shows_the_branch_of_a_session_that_started_outside_a_repo(self, db, alpha, beta,
+                                                                                          projects, tmp_path):
+        """s1 started at a desk outside any repo, so it has no info.branch, and
+        then worked in alpha. The hook shows alpha's branch."""
+        desk = tmp_path / "desk"
+        desk.mkdir()
+        start(db, "s1", desk, T)
+        edit(db, "s1", alpha, T + MIN, alpha / "src" / "app.py", "t1")
+        start(db, "s2", beta, S2)
+        transcript(projects, "s1", agent("s1", T + 1, said("here"), cwd=str(desk)),
+                   agent("s1", T + MIN + 1, said("editing"), cwd=str(alpha), gitBranch="agent/abc-101-alpha"))
+        rebuilt, built, _res = rebuilt_and_built(db, projects)
+        assert "branch agent/abc-101-alpha" in built[1] and rebuilt == built
+
+    def test_a_rebuilt_roster_shows_no_branch_when_the_session_edits_outside_its_cwd_checkout(self, db, alpha, beta,
+                                                                                                projects):
+        """s1's cwd is alpha while it edits a file in beta. The hook shows beta,
+        the checkout of the edit, and no branch, since that is not where s1's
+        cwd is."""
+        start(db, "s1", alpha, T)
+        edit(db, "s1", alpha, T + MIN, beta / "src" / "app.py", "t1")
+        start(db, "s2", beta, S2)
+        transcript(projects, "s1",
+                   agent("s1", T + MIN + 1, said("editing"), cwd=str(alpha), gitBranch="agent/abc-101-alpha"))
+        rebuilt, built, _res = rebuilt_and_built(db, projects)
+        assert "worktree beta" in built[1] and "branch" not in built[1] and rebuilt == built
+
+    def test_a_session_with_no_transcript_is_placed_by_info_branch_and_counted(self, db, alpha, beta, projects):
+        roster_for_s2(db, alpha, beta)
+        rebuilt, built, res = rebuilt_and_built(db, projects)
+        assert rebuilt == built and res.placed == (1, 1)
+        assert "Sessions placed without a transcript: 1 of 1." in measure.render(res, LATER)
 
     def test_a_recomputed_roster_renders_the_text_of_the_as_built_detail(self, db, alpha, beta, projects):
         """For a session that stayed in one checkout, the detail the recompute
