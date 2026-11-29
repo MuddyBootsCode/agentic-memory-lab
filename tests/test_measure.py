@@ -7,6 +7,7 @@ temporary projects folder. Nothing here reads the live store.
 
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -585,3 +586,66 @@ class TestTableAndCommandLine:
         assert code == 0 and {n["window"] for n in saved["notices"]} == {"read"}
         assert measure.parse_args([]).out == os.path.join(os.path.dirname(os.path.dirname(__file__)), "experiments",
                                                           "measure", "results")
+
+
+DAY = 24 * HOUR
+
+
+def delivered_rosters(db, alpha, beta, at, count, prefix="r"):
+    """``count`` sessions start in beta from ``at`` on, one a minute, each
+    getting a delivered roster that names an anchor session in alpha."""
+    switch_on(db, "roster")
+    start(db, f"{prefix}-anchor", alpha, at - MIN)
+    for n in range(count):
+        start(db, f"{prefix}{n:02d}", beta, at + n * MIN)
+
+
+def sampled(path):
+    return re.findall(r"session (\S+)\n", path.read_text())
+
+
+class TestSample:
+    def test_ten_of_twelve_are_sampled_and_a_second_run_samples_the_same_ten(self, db, alpha, beta, projects,
+                                                                            tmp_path, capsys):
+        delivered_rosters(db, alpha, beta, T, 12)
+        out = tmp_path / "out"
+        cli(capsys, "--db", db, "--projects", str(projects), "--out", str(out), "--sample", "10", now=T + 2 * HOUR)
+        (first,) = out.glob("sample-*.md")
+        chosen = sampled(first)
+        first.unlink()
+        cli(capsys, "--db", db, "--projects", str(projects), "--out", str(out), "--sample", "10", now=T + 3 * HOUR)
+        (second,) = out.glob("sample-*.md")
+        assert len(chosen) == 10 == len(set(chosen)) and set(chosen) <= {f"r{n:02d}" for n in range(12)}
+        assert sampled(second) == chosen
+
+    def test_a_notice_delivered_8_days_ago_is_not_sampled(self, db, alpha, beta, projects, tmp_path, capsys):
+        delivered_rosters(db, alpha, beta, T, 1, prefix="old")
+        delivered_rosters(db, alpha, beta, T + 8 * DAY - HOUR, 1, prefix="new")
+        out = tmp_path / "out"
+        cli(capsys, "--db", db, "--projects", str(projects), "--out", str(out), "--sample", "10", now=T + 8 * DAY)
+        (path,) = out.glob("sample-*.md")
+        assert sampled(path) == ["new00"]
+
+    def test_with_no_delivered_notice_no_sample_is_written_and_one_line_says_so(self, db, alpha, beta, projects,
+                                                                               tmp_path, capsys):
+        roster_for_s2(db, alpha, beta)
+        out = tmp_path / "out"
+        code, printed = cli(capsys, "--db", db, "--projects", str(projects), "--out", str(out), "--sample", "10")
+        assert code == 0 and list(out.glob("sample-*.md")) == []
+        assert printed.splitlines()[-1] == "No delivered notice in the last 7 days, so no sample was written."
+
+    def test_the_sample_holds_the_window_in_order_cut_and_tool_calls_by_name(self, db, alpha, beta, projects,
+                                                                            tmp_path, capsys):
+        delivered_rosters(db, alpha, beta, T, 1)
+        transcript(projects, "r00", human("r00", T + 1, "p" * 5000),
+                   agent("r00", T + 5, said("t" * 5000),
+                         {"type": "tool_use", "id": "x", "name": "Read", "input": {"file_path": "/hidden/input.py"}}),
+                   agent("r00", T + 6, said("second answer")), human("r00", T + MIN, "next prompt"))
+        out = tmp_path / "out"
+        cli(capsys, "--db", db, "--projects", str(projects), "--out", str(out), "--sample", "5", now=T + 2 * HOUR)
+        (path,) = out.glob("sample-*.md")
+        text = path.read_text()
+        body = text[text.index("session r00"):]
+        assert body.index("p" * 4000) < body.index("t" * 4000) < body.index("tool: Read") < body.index("second answer")
+        assert "p" * 4001 not in body and "t" * 4001 not in body
+        assert "/hidden/input.py" not in text and "next prompt" not in text

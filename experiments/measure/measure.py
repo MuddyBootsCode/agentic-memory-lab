@@ -56,6 +56,7 @@ import bisect
 import collections
 import json
 import os
+import random
 import re
 import shutil
 import sqlite3
@@ -505,13 +506,16 @@ def read_transcript(paths, sid) -> list:
                 if ts is None:
                     continue
                 content = (rec.get("message") or {}).get("content") if isinstance(rec.get("message"), dict) else None
-                blocks = content if isinstance(content, list) else []
+                blocks = []
+                if rec["type"] == "assistant" and isinstance(content, list):
+                    # Text blocks and tool calls by name, in order. Thinking and tool inputs are not kept.
+                    for b in content:
+                        if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str):
+                            blocks.append(("text", b["text"]))
+                        elif isinstance(b, dict) and b.get("type") == "tool_use":
+                            blocks.append(("tool", b.get("name") or "tool"))
                 out.append({"ts": ts, "type": rec["type"],
-                            "human": replay.human_prompt(rec) if rec["type"] == "user" else None,
-                            "texts": [b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"]
-                            if rec["type"] == "assistant" else [],
-                            "tools": [b.get("name") or "tool" for b in blocks
-                                      if isinstance(b, dict) and b.get("type") == "tool_use"]})
+                            "human": replay.human_prompt(rec) if rec["type"] == "user" else None, "blocks": blocks})
     out.sort(key=lambda r: r["ts"])
     return out
 
@@ -579,7 +583,7 @@ def read_windows(st: Store, notices, projects: str) -> None:
                 n.window = "no turn"
                 continue
             n.window, n.records = "read", w
-            text = "\n".join(t for r in w if r["type"] == "assistant" for t in r["texts"])
+            text = "\n".join(value for r in w for kind, value in r["blocks"] if kind == "text")
             n.mention, n.mention_first = mention(n, text, own, rules.repo_name(n.repo) if n.repo else None)
 
 
@@ -735,6 +739,46 @@ def results(res: Result, now: float) -> dict:
                          "reaction": n.reaction, "reaction_first": n.reaction_first} for n in res.notices]}
 
 
+SAMPLE_DAYS = 7
+SAMPLE_CUT = 4000  # characters kept of each prompt and each piece of assistant text
+
+
+def write_sample(res: Result, out: str, size: int, now: float) -> str | None:
+    """For the hand reading of confusion: up to ``size`` delivered notices of
+    each kind from the last 7 days, the same ones for every run in one ISO week.
+    It holds transcript text, so it goes only to the ignored results folder.
+    None when there is no delivered notice to sample."""
+    recent = [n for n in res.notices if n.period == "after" and n.ts >= now - SAMPLE_DAYS * 86400]
+    if not recent:
+        return None
+    year, week, _day = datetime.fromtimestamp(now, timezone.utc).isocalendar()
+    seed = f"{year}-W{week:02d}"
+    lines = [f"# Swarm-memory notice sample, {_utc(now, '%Y-%m-%d')}", "",
+             f"Seed {seed}: up to {size} delivered notices of each kind from the last {SAMPLE_DAYS} days."
+             " This file holds transcript text. Keep it on this machine.", ""]
+    for kind in KINDS:
+        group = sorted((n for n in recent if n.kind == kind), key=lambda n: (n.ts, n.session))
+        if len(group) > size:
+            group = sorted(random.Random(seed).sample(group, size), key=lambda n: (n.ts, n.session))
+        lines += [f"## {kind}", ""] + ([] if group else ["(none)", ""])
+        for n in group:
+            names = "; ".join(f"{k} {', '.join(sorted(n.names[k]))}" for k in NAME_KINDS if n.names[k])
+            lines += [f"### {_utc(n.ts)} UTC, session {n.session}", "", f"Names: {names or '(none)'}", ""]
+            if n.window != "read":
+                lines += [f"({n.window})", ""]
+                continue
+            for r in n.records:
+                if r["human"]:
+                    lines.append(f"- prompt: {r['human'][:SAMPLE_CUT]}")
+                for what, value in r["blocks"]:
+                    lines.append(f"- assistant: {value[:SAMPLE_CUT]}" if what == "text" else f"- tool: {value}")
+            lines.append("")
+    path = os.path.join(out, f"sample-{_utc(now, '%Y-%m-%d')}.md")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines))
+    return path
+
+
 def parse_args(argv):
     p = argparse.ArgumentParser(prog="measure.py", description="Count how often each swarm-memory notice was"
                                 " followed by a visible reaction, before and after delivery (MUD-872).")
@@ -761,6 +805,9 @@ def main(argv=None, now=None) -> int:
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(results(res, now), fh, indent=1, sort_keys=True)
     print(f"\nResults file: {path}")
+    if args.sample is not None:
+        sample = write_sample(res, args.out, args.sample, now)
+        print(f"Sample file: {sample}" if sample else "No delivered notice in the last 7 days, so no sample was written.")
     return 0
 
 
