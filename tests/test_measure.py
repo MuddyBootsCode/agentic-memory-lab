@@ -853,6 +853,39 @@ class TestSample:
         assert code == 2 and len(err.splitlines()) == 1 and str(results / name) in err
         assert (results / name).read_text() == "tracked\n"
 
+    def test_a_sample_git_cannot_answer_for_inside_a_repo_is_not_written(self, db, alpha, beta, projects, repo,
+                                                                         capsys, monkeypatch):
+        """MUD-872 Codex run 3: git exits 128 on its own failures too, so inside
+        a work tree only an answer of "ignored" lets the sample be written."""
+        no_git_config(monkeypatch)
+        delivered_rosters(db, alpha, beta, T, 2)
+        own = repo / "own"
+        own.mkdir()
+        (own / ".gitignore").write_text("*.json\n")
+        (repo / ".git" / "config").write_text("[core\n")
+        code = measure.main(["--db", db, "--projects", str(projects), "--out", str(own), "--sample", "1"],
+                            now=T + 2 * HOUR)
+        _out, err = capsys.readouterr()
+        assert code == 2 and not list(own.glob("sample-*.md")) and len(err.splitlines()) == 1
+        assert str(own / "sample-") in err and "exited 128" in err
+
+    def test_a_sample_inside_a_repo_with_no_git_is_not_written(self, db, alpha, beta, projects, repo, tmp_path,
+                                                              capsys, monkeypatch):
+        """Even a folder that ignores everything: with no git to ask, no sample."""
+        no_git_config(monkeypatch)
+        delivered_rosters(db, alpha, beta, T, 2)
+        own = repo / "own"
+        own.mkdir()
+        (own / ".gitignore").write_text("*\n")
+        empty = tmp_path / "empty-bin"
+        empty.mkdir()
+        monkeypatch.setenv("PATH", str(empty))
+        code = measure.main(["--db", db, "--projects", str(projects), "--out", str(own), "--sample", "1"],
+                            now=T + 2 * HOUR)
+        _out, err = capsys.readouterr()
+        assert code == 2 and not list(own.glob("sample-*.md")) and len(err.splitlines()) == 1
+        assert "git was not found" in err
+
     def test_a_sample_outside_any_repo_is_written_with_or_without_git(self, db, alpha, beta, projects, tmp_path,
                                                                      capsys, monkeypatch):
         no_git_config(monkeypatch)
