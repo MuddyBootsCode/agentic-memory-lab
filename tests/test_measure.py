@@ -10,6 +10,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+from datetime import datetime, timezone
 
 import pytest
 
@@ -328,3 +329,112 @@ class TestRecompute:
         forget(db)
         read(db, "s2", beta, T + 3 * MIN, beta / "src" / "app.py", "t3")
         assert [(n.source, n.ts) for n in pick(run(db, projects), kind="same_file")] == [("recomputed", T + 2 * MIN)]
+
+
+def iso(ts):
+    return datetime.fromtimestamp(ts, timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def transcript(projects, sid, *records):
+    folder = projects / "-scratch-proj"
+    folder.mkdir(exist_ok=True)
+    with open(folder / f"{sid}.jsonl", "w") as fh:
+        for r in records:
+            fh.write(json.dumps(r) + "\n")
+
+
+def human(sid, ts, words, uuid=None, **extra):
+    return {"type": "user", "sessionId": sid, "uuid": uuid or f"h{ts}", "timestamp": iso(ts),
+            "message": {"role": "user", "content": words}, **extra}
+
+
+def agent(sid, ts, *blocks, uuid=None, **extra):
+    return {"type": "assistant", "sessionId": sid, "uuid": uuid or f"a{ts}", "timestamp": iso(ts),
+            "message": {"role": "assistant", "content": list(blocks)}, **extra}
+
+
+def said(words):
+    return {"type": "text", "text": words}
+
+
+def roster_for_s2(db, alpha, beta):
+    """s1 edits app.py in alpha; s2 starts in beta at T+4 min and gets a roster."""
+    start(db, "s1", alpha, T)
+    edit(db, "s1", alpha, T + MIN, alpha / "src" / "app.py", "t1")
+    start(db, "s2", beta, T + 4 * MIN)
+
+
+S2 = T + 4 * MIN  # the time of s2's roster
+
+
+class TestWindowAndMention:
+    def test_a_roster_at_startup_is_read_from_the_first_answer_to_the_second_prompt(self, db, alpha, beta, projects):
+        roster_for_s2(db, alpha, beta)
+        transcript(projects, "s2", human("s2", S2 + 5, "first"), agent("s2", S2 + 10, said("I see alpha is busy.")),
+                   human("s2", S2 + MIN, "second"), agent("s2", S2 + MIN + 5, said("Working on ABC-101 now.")))
+        (n,) = pick(run(db, projects), kind="roster")
+        assert (n.window, n.mention_first) == ("read", {"worktree"})
+
+    def test_a_same_file_notice_in_a_turn_is_read_to_the_next_prompt(self, db, alpha, beta, projects):
+        edit(db, "s1", alpha, T, alpha / "src" / "app.py", "t1")
+        read(db, "s2", beta, T + 2 * MIN, beta / "src" / "app.py", "t2")
+        transcript(projects, "s2", human("s2", T + MIN, "go"),
+                   agent("s2", T + 1.5 * MIN, {"type": "tool_use", "id": "x", "name": "Read", "input": {}}),
+                   agent("s2", T + 2 * MIN + 5, said("agent/abc-101-alpha has it")),
+                   human("s2", T + 3 * MIN, "next"), agent("s2", T + 3 * MIN + 5, said("alpha again")))
+        (n,) = pick(run(db, projects), kind="same_file")
+        assert n.mention_first == {"branch"}
+
+    def test_a_summary_a_tool_result_and_a_non_human_record_do_not_end_the_window(self, db, alpha, beta, projects):
+        roster_for_s2(db, alpha, beta)
+        transcript(projects, "s2", human("s2", S2 + 5, "first"), agent("s2", S2 + 10, said("ok")),
+                   human("s2", S2 + 15, "a summary", isCompactSummary=True),
+                   {**human("s2", S2 + 20, "x"), "message": {"role": "user", "content": [
+                       {"type": "tool_result", "tool_use_id": "x", "content": "out"}]}},
+                   human("s2", S2 + 25, "<system-reminder>r</system-reminder>", isMeta=True),
+                   agent("s2", S2 + 30, said("ABC-101 is held")), human("s2", S2 + MIN, "second"))
+        (n,) = pick(run(db, projects), kind="roster")
+        assert n.mention_first == {"ticket"}
+
+    def test_another_sessions_record_a_sidechain_and_a_repeated_uuid_are_not_read(self, db, alpha, beta, projects):
+        roster_for_s2(db, alpha, beta)
+        transcript(projects, "s2", agent("s2", S2 - 30, said("nothing"), uuid="dup"),
+                   human("s2", S2 + 5, "first"), agent("s2", S2 + 10, said("ok")),
+                   agent("zz", S2 + 15, said("alpha")), agent("s2", S2 + 20, said("alpha"), isSidechain=True),
+                   agent("s2", S2 + 25, said("alpha"), uuid="dup"), human("s2", S2 + MIN, "second"))
+        (n,) = pick(run(db, projects), kind="roster")
+        assert (n.window, n.mention_first) == ("read", set())
+
+    def test_no_file_is_no_transcript_and_no_answer_after_the_notice_is_no_turn(self, db, alpha, beta, projects):
+        roster_for_s2(db, alpha, beta)
+        assert [n.window for n in pick(run(db, projects), kind="roster")] == ["no transcript"]
+        transcript(projects, "s2", human("s2", S2 - 30, "before"), agent("s2", S2 - 20, said("alpha")))
+        assert [n.window for n in pick(run(db, projects), kind="roster")] == ["no turn"]
+
+    def test_a_name_is_found_only_as_a_whole_name(self):
+        for text in ("see src/app.py now", "`src/app.py`", "'src/app.py'", '"src/app.py"', "/x/src/app.py/"):
+            assert measure.found("src/app.py", text), text
+        assert not measure.found("ABC-1", "ticket ABC-10 is done")
+        assert not measure.found("app.py", "the app.pyc file")
+        assert not measure.found("ab", "ab is two letters")
+
+    def test_d28_leaves_out_names_the_session_has_from_its_own_work(self):
+        names = {"worktree": {"ab"}, "branch": {"agent/abc-101-alpha", "agent/abc-102-beta", "main"},
+                 "ticket": {"ABC-101", "ABC-103"}, "file": set()}
+        n = measure.Notice("holders", "before", "logged", T, "s2", False, ["s1"], names, asked={"ABC-103"})
+        own = {"worktree": {"beta"}, "branch": {"agent/abc-102-beta"}, "ticket": {"ABC-102"}}
+        words = "agent/abc-102-beta on main, ab, ABC-103, and agent/abc-101-alpha"
+        assert measure.mention(n, words, own, "proj") == ({"branch"}, {"branch", "ticket"})
+        opened = measure.Notice("same_file", "before", "logged", T, "s2", False, ["s1"],
+                                {"worktree": set(), "branch": set(), "ticket": set(), "file": {"src/app.py"}},
+                                file="k::src/app.py")
+        assert measure.mention(opened, "editing src/app.py", own, "proj") == (set(), {"file"})
+
+    def test_thinking_and_tool_inputs_are_not_read(self, db, alpha, beta, projects):
+        roster_for_s2(db, alpha, beta)
+        transcript(projects, "s2", human("s2", S2 + 5, "first"),
+                   agent("s2", S2 + 10, {"type": "thinking", "thinking": "alpha has ABC-101"},
+                         {"type": "tool_use", "id": "x", "name": "Read", "input": {"file_path": "src/app.py"}}),
+                   human("s2", S2 + MIN, "second"))
+        (n,) = pick(run(db, projects), kind="roster")
+        assert (n.window, n.mention_first) == ("read", set())

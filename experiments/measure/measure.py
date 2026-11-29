@@ -55,6 +55,7 @@ import bisect
 import collections
 import json
 import os
+import re
 import shutil
 import sqlite3
 import sys
@@ -63,14 +64,19 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(ROOT, "src"))
+sys.path.insert(0, os.path.join(ROOT, "experiments", "replay"))
 
-from swarm_memory import observe  # noqa: E402
+import replay  # noqa: E402
+from swarm_memory import observe, rules  # noqa: E402
 from swarm_memory.observe import BRIEF_FILES, FILES_SHOWN, SHOWN_LIMIT, WINDOW_S  # noqa: E402
 
 KINDS = ("roster", "holders", "same_file")
 MOMENT_KIND = {"session_start": "roster", "first_prompt": "holders", "brief_file": "holders", "same_file": "same_file"}
 NAME_KINDS = ("worktree", "branch", "ticket", "file")
 NEVER = float("inf")
+EDGE = "A-Za-z0-9_-"  # a name is found only with none of these directly before or after it
+MIN_NAME = 3
+COMMON_BRANCHES = {"main", "master", "HEAD"}
 
 
 def _names() -> dict:
@@ -103,6 +109,9 @@ class Notice:
         self.kind, self.period, self.source, self.ts, self.session = kind, period, source, ts, session
         self.subagent, self.listed, self.names, self.repo = subagent, list(listed), names, repo
         self.asked, self.file, self.other_worktree = set(asked), file, other_worktree
+        self.window = None  # "no transcript", "no turn" or "read"
+        self.records: list = []  # the window's transcript records, for the sample
+        self.mention, self.mention_first = set(), set()  # kinds of name found, under D28 and as first written
 
     def __repr__(self):
         return f"Notice({self.kind}, {self.period}, {self.source}, {self.ts}, {self.session})"
@@ -430,6 +439,139 @@ def recompute_check(st: Store, rules_live) -> dict:
     return {k: (len(logged[k]), len(again[k]), len(logged[k] & again[k])) for k in ("same_file", "roster")}
 
 
+# ---------------------------------------------------------------- the window and the mention
+
+def transcripts(projects: str, sids) -> dict:
+    """The transcript files named by each session id, under any project folder."""
+    out = collections.defaultdict(list)
+    try:
+        folders = sorted(os.listdir(projects))
+    except OSError:
+        return out
+    for folder in folders:
+        path = os.path.join(projects, folder)
+        if os.path.isdir(path):
+            for sid in sids:
+                candidate = os.path.join(path, f"{sid}.jsonl")
+                if os.path.isfile(candidate):
+                    out[sid].append(candidate)
+    return out
+
+
+def read_transcript(paths, sid) -> list:
+    """The session's own user and assistant records in time order: no other
+    session's record, no sidechain, each ``uuid`` once. Lines are tested
+    cheaply before they are parsed, as ``replay.scan_transcript`` does, and a
+    tool result is never a prompt, so it is not parsed at all."""
+    seen, out = set(), []
+    for path in paths:
+        try:
+            fh = open(path, encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        with fh:
+            for raw in fh:
+                if raw.startswith('{"type":"') and not raw.startswith(('{"type":"user"', '{"type":"assistant"')):
+                    continue
+                if '"user"' not in raw and '"assistant"' not in raw:
+                    continue
+                if '"tool_result"' in raw and '"type":"assistant"' not in raw:
+                    continue
+                try:
+                    rec = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict) or rec.get("type") not in ("user", "assistant"):
+                    continue
+                if rec.get("sessionId") not in (None, sid) or rec.get("isSidechain"):
+                    continue
+                uuid = rec.get("uuid")
+                if uuid is not None:
+                    if uuid in seen:
+                        continue
+                    seen.add(uuid)
+                ts = replay.parse_ts(rec.get("timestamp"))
+                if ts is None:
+                    continue
+                content = (rec.get("message") or {}).get("content") if isinstance(rec.get("message"), dict) else None
+                blocks = content if isinstance(content, list) else []
+                out.append({"ts": ts, "type": rec["type"],
+                            "human": replay.human_prompt(rec) if rec["type"] == "user" else None,
+                            "texts": [b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"]
+                            if rec["type"] == "assistant" else [],
+                            "tools": [b.get("name") or "tool" for b in blocks
+                                      if isinstance(b, dict) and b.get("type") == "tool_use"]})
+    out.sort(key=lambda r: r["ts"])
+    return out
+
+
+def window(records, ts):
+    """The records from ``ts`` to the first human prompt after the first answer
+    at or after ``ts``, or to the end. None when there is no answer."""
+    after = [r for r in records if r["ts"] >= ts]
+    first = next((i for i, r in enumerate(after) if r["type"] == "assistant"), None)
+    if first is None:
+        return None
+    end = next((i for i in range(first + 1, len(after)) if after[i]["human"]), len(after))
+    return after[:end]
+
+
+def found(name, text) -> bool:
+    """A name occurs with no letter, digit, ``_`` or ``-`` directly before or
+    after it. Case-sensitive. A name shorter than 3 characters is never found."""
+    if not isinstance(name, str) or len(name) < MIN_NAME:
+        return False
+    return re.search(rf"(?<![{EDGE}]){re.escape(name)}(?![{EDGE}])", text) is not None
+
+
+def own_names(st: Store, sid) -> dict:
+    """The receiving session's own worktree folders, branches and tickets, from its session record."""
+    info = st.info(sid)
+    return {"worktree": {os.path.basename(key) for _t, key in st.session_links(sid, "worktree")},
+            "branch": {b for b in (info.get("branch"), (info.get("at") or {}).get("branch")) if b},
+            "ticket": {key for _t, key in st.session_links(sid, "ticket")}}
+
+
+def mention(notice: Notice, text: str, own: dict, repo_name) -> tuple[set, set]:
+    """The kinds of name found in the agent's text: under D28 (only names the
+    receiving session could not have from its own work), and as first written."""
+    left_out = {k: set() for k in NAME_KINDS}
+    left_out["worktree"] |= set(own.get("worktree", ())) | ({repo_name} if repo_name else set())
+    left_out["branch"] |= set(own.get("branch", ())) | COMMON_BRANCHES
+    left_out["ticket"] |= set(own.get("ticket", ()))
+    if notice.kind == "same_file" and notice.file:
+        left_out["file"].add(_rel(notice.file))
+    if notice.kind == "holders":
+        left_out["ticket"] |= notice.asked
+        left_out["file"] |= notice.asked
+    first = {k for k in NAME_KINDS if any(found(v, text) for v in notice.names[k])}
+    d28 = {k for k in NAME_KINDS if any(found(v, text) for v in notice.names[k] - left_out[k])}
+    return d28, first
+
+
+def read_windows(st: Store, notices, projects: str) -> None:
+    """Each notice's window and mentions, one session's transcript at a time."""
+    by_session = collections.defaultdict(list)
+    for n in notices:
+        by_session[n.session].append(n)
+    paths = transcripts(projects, list(by_session))
+    for sid, group in by_session.items():
+        if sid not in paths:
+            for n in group:
+                n.window = "no transcript"
+            continue
+        records = read_transcript(paths[sid], sid)
+        own = own_names(st, sid)
+        for n in group:
+            w = window(records, n.ts)
+            if w is None:
+                n.window = "no turn"
+                continue
+            n.window, n.records = "read", w
+            text = "\n".join(t for r in w if r["type"] == "assistant" for t in r["texts"])
+            n.mention, n.mention_first = mention(n, text, own, rules.repo_name(n.repo) if n.repo else None)
+
+
 # ---------------------------------------------------------------- the measurement
 
 def measure(db: str, projects: str, now: float) -> Result:
@@ -447,6 +589,7 @@ def measure(db: str, projects: str, now: float) -> Result:
     notices, switch_on = from_rows(st, triples)
     notices += recomputed
     notices.sort(key=lambda n: (n.ts, KINDS.index(n.kind), n.session))
+    read_windows(st, notices, projects)
     return Result(notices, rules_live, switch_on, recompute_check(st, rules_live))
 
 
