@@ -438,3 +438,72 @@ class TestWindowAndMention:
                    human("s2", S2 + MIN, "second"))
         (n,) = pick(run(db, projects), kind="roster")
         assert (n.window, n.mention_first) == ("read", set())
+
+
+def answered(projects, sid, ts, words="ok"):
+    """A transcript in which the session answers right after ``ts``."""
+    transcript(projects, sid, human(sid, ts + 1, "go"), agent(sid, ts + 5, said(words)))
+
+
+class TestActionsAndReaction:
+    def test_same_file_no_edit_in_30_minutes_is_an_action_and_an_edit_after_10_is_none(self, db, alpha, beta, projects):
+        edit(db, "s1", alpha, T, alpha / "src" / "app.py", "t1")
+        read(db, "s2", beta, T + 2 * MIN, beta / "src" / "app.py", "t2")
+        read(db, "s3", beta, T + 3 * MIN, beta / "src" / "app.py", "t3")
+        edit(db, "s3", beta, T + 13 * MIN, beta / "src" / "app.py", "t4")
+        got = {n.session: (n.possible, n.action, n.action_first) for n in pick(run(db, projects), kind="same_file")}
+        assert got == {"s2": (True, True, True), "s3": (True, False, False)}
+
+    def test_same_file_a_read_of_the_other_copy_before_the_next_edit_is_an_action(self, db, alpha, beta, projects):
+        edit(db, "s1", alpha, T, alpha / "src" / "app.py", "t1")
+        read(db, "s2", beta, T + 2 * MIN, beta / "src" / "app.py", "t2")
+        read(db, "s2", beta, T + 5 * MIN, alpha / "src" / "app.py", "t3")
+        edit(db, "s2", beta, T + 14 * MIN, beta / "src" / "app.py", "t4")
+        read(db, "s3", beta, T + 3 * MIN, beta / "src" / "app.py", "t5")
+        edit(db, "s3", beta, T + 15 * MIN, beta / "src" / "app.py", "t6")
+        read(db, "s3", beta, T + 16 * MIN, alpha / "src" / "app.py", "t7")
+        got = {n.session: n.action for n in pick(run(db, projects), kind="same_file") if n.listed == ["s1"]}
+        assert got == {"s2": True, "s3": False}
+
+    def test_roster_editing_a_listed_sessions_file_within_60_minutes_is_no_action(self, db, alpha, beta, projects):
+        start(db, "s1", alpha, T)
+        edit(db, "s1", alpha, T + MIN, alpha / "src" / "app.py", "t1")
+        start(db, "s2", beta, T + 4 * MIN)
+        start(db, "s3", beta, T + 5 * MIN)
+        edit(db, "s2", beta, T + 30 * MIN, beta / "src" / "app.py", "t2")
+        edit(db, "s3", beta, T + 66 * MIN, beta / "src" / "app.py", "t3")
+        got = {n.session: n.action for n in pick(run(db, projects), kind="roster")}
+        assert got == {"s2": False, "s3": True}
+
+    def test_roster_with_nothing_to_avoid_is_not_possible_under_d29(self, db, alpha, beta, projects):
+        start(db, "s1", alpha, T)
+        start(db, "s2", beta, T + MIN)
+        (n,) = pick(run(db, projects), kind="roster")
+        assert (n.possible, n.action, n.action_first) == (False, None, True)
+
+    def test_a_notice_less_than_60_minutes_old_is_pending_and_in_no_rate(self, db, alpha, beta, projects):
+        roster_for_s2(db, alpha, beta)
+        answered(projects, "s2", S2, "alpha")
+        res = run(db, projects, now=S2 + 30 * MIN)
+        (n,) = pick(res, kind="roster")
+        assert n.status == "pending"
+        c = measure.count([n])
+        assert (c["pending"], c["measured"], c["mention"], c["reaction"], c["reaction_first"]) == (1, 0, 0, 0, 0)
+
+    def test_a_subagent_notice_has_its_own_column_and_is_in_no_rate(self, db, alpha, beta, projects):
+        edit(db, "s1", alpha, T, alpha / "src" / "app.py", "t1")
+        read(db, "s2", beta, T + 2 * MIN, beta / "src" / "app.py", "t2", agent_id="sub1")
+        answered(projects, "s2", T + 2 * MIN, "alpha")
+        (n,) = pick(run(db, projects), kind="same_file")
+        c = measure.count([n])
+        assert (n.subagent, n.status, c["subagent"], c["measured"], c["reaction"]) == (True, "subagent", 1, 0, 0)
+
+    def test_a_reaction_is_a_mention_alone_or_an_action_alone(self, db, alpha, beta, projects):
+        roster_for_s2(db, alpha, beta)
+        start(db, "s3", beta, T + 5 * MIN)
+        answered(projects, "s2", S2, "alpha is on it")
+        answered(projects, "s3", T + 5 * MIN, "ok")
+        edit(db, "s2", beta, T + 10 * MIN, beta / "src" / "app.py", "t2")
+        got = {n.session: (bool(n.mention), n.action, n.reaction, n.reaction_first, n.status)
+               for n in pick(run(db, projects), kind="roster")}
+        assert got == {"s2": (True, False, True, True, "measured"), "s3": (False, True, True, True, "measured")}

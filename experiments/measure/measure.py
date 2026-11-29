@@ -77,6 +77,10 @@ NEVER = float("inf")
 EDGE = "A-Za-z0-9_-"  # a name is found only with none of these directly before or after it
 MIN_NAME = 3
 COMMON_BRANCHES = {"main", "master", "HEAD"}
+SAME_FILE_ACTION_S = 30 * 60  # a same-file notice's file not edited in this long is an action
+LIST_ACTION_S = 60 * 60  # a roster or holders notice's files not edited in this long is an action
+PENDING_S = 60 * 60  # a notice younger than this is pending
+STATUSES = ("subagent", "pending", "no transcript", "no turn", "measured")  # each notice has the first that holds
 
 
 def _names() -> dict:
@@ -112,6 +116,9 @@ class Notice:
         self.window = None  # "no transcript", "no turn" or "read"
         self.records: list = []  # the window's transcript records, for the sample
         self.mention, self.mention_first = set(), set()  # kinds of name found, under D28 and as first written
+        self.possible, self.action, self.action_first = False, None, False  # D29: action is None when not possible
+        self.status = None
+        self.reaction = self.reaction_first = False
 
     def __repr__(self):
         return f"Notice({self.kind}, {self.period}, {self.source}, {self.ts}, {self.session})"
@@ -572,6 +579,62 @@ def read_windows(st: Store, notices, projects: str) -> None:
             n.mention, n.mention_first = mention(n, text, own, rules.repo_name(n.repo) if n.repo else None)
 
 
+# ---------------------------------------------------------------- actions, status and reaction
+
+def actions(st: Store, n: Notice) -> tuple[bool, bool | None, bool]:
+    """Whether an action was possible, the action under D29 (None when it was
+    not possible), and the action as first written, from the receiving
+    session's activity records, subagents included."""
+    mine = [a for a in st.by_session.get(n.session, []) if a.kind == "activity" and a.ts > n.ts]
+    if n.kind == "same_file":
+        touches = [a for a in mine if a.file == n.file]
+        edits = [a.ts for a in touches if a.action == "edit"]
+        next_edit = edits[0] if edits else NEVER
+        act = (not any(ts <= n.ts + SAME_FILE_ACTION_S for ts in edits)
+               or any(a.action == "read" and a.worktree == n.other_worktree and a.ts < next_edit for a in touches))
+        return True, act, act
+    avoid = {a.file for o in n.listed for a in st.by_session.get(o, [])
+             if a.kind == "activity" and a.action == "edit" and a.file and not a.brief and n.ts - WINDOW_S <= a.ts <= n.ts}
+    if not avoid:
+        return False, None, True
+    act = not any(a.action == "edit" and a.file in avoid and a.ts <= n.ts + LIST_ACTION_S for a in mine)
+    return True, act, act
+
+
+def judge(st: Store, n: Notice, now: float) -> None:
+    n.possible, n.action, n.action_first = actions(st, n)
+    if n.subagent:
+        n.status = "subagent"
+    elif now - n.ts < PENDING_S:
+        n.status = "pending"
+    elif n.window in ("no transcript", "no turn"):
+        n.status = n.window
+    else:
+        n.status = "measured"
+    n.reaction = bool(n.mention) or bool(n.action)
+    n.reaction_first = bool(n.mention_first) or n.action_first
+
+
+COLUMNS = ("notices", "subagent", "no transcript", "no turn", "pending", "measured", "mention", "possible", "action",
+           "reaction", "reaction_first")
+
+
+def count(notices) -> dict:
+    """The table's counts for a group of notices. Mention, action possible,
+    action and both reactions count measured notices only."""
+    c = dict.fromkeys(COLUMNS, 0)
+    c["notices"] = len(notices)
+    for n in notices:
+        c[n.status] += 1
+        if n.status == "measured":
+            c["mention"] += bool(n.mention)
+            c["possible"] += n.possible
+            c["action"] += bool(n.action)
+            c["reaction"] += n.reaction
+            c["reaction_first"] += n.reaction_first
+    return c
+
+
 # ---------------------------------------------------------------- the measurement
 
 def measure(db: str, projects: str, now: float) -> Result:
@@ -590,6 +653,8 @@ def measure(db: str, projects: str, now: float) -> Result:
     notices += recomputed
     notices.sort(key=lambda n: (n.ts, KINDS.index(n.kind), n.session))
     read_windows(st, notices, projects)
+    for n in notices:
+        judge(st, n, now)
     return Result(notices, rules_live, switch_on, recompute_check(st, rules_live))
 
 
