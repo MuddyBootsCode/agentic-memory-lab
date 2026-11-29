@@ -726,6 +726,22 @@ class TestActionsAndReaction:
         c = measure.count([n])
         assert (c["overlap"], c["measured"], c["mention"], c["reaction"], c["reaction_first"]) == (1, 0, 0, 0, 0)
 
+    def test_a_before_notice_after_its_session_was_shown_a_notice_is_overlap(self, db, alpha, beta, projects):
+        """MUD-872 Codex run 6: roster on, holders off. s2 is delivered a roster
+        at its start and logs a holders notice at its first prompt. Its answer
+        was written after it saw the roster, so the holders notice gives no
+        baseline."""
+        switch_on(db, "roster")
+        start(db, "s1", alpha, T)
+        edit(db, "s1", alpha, T + MIN, alpha / "src" / "app.py", "t1")
+        start(db, "s2", beta, S2)
+        prompt(db, "s2", beta, S2 + MIN, "Fix ABC-101")
+        transcript(projects, "s2", human("s2", S2 + MIN, "Fix ABC-101"), agent("s2", S2 + MIN + 5, said("ok")))
+        res = run(db, projects)
+        assert [n.period for n in pick(res, kind="roster")] == ["after"]
+        (n,) = pick(res, kind="holders")
+        assert (n.period, n.status) == ("before", "overlap")
+
     def test_a_before_notice_whose_session_is_delivered_one_after_its_hour_and_turn_is_measured(self, db, alpha,
                                                                                                 beta, projects):
         roster_for_s2(db, alpha, beta)

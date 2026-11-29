@@ -44,11 +44,13 @@ Kinds and sources
   its notice is the delivered one, and counting it before as well would put the
   agent's answer to the delivery into the baseline.
 * A before notice is ``overlap`` when its receiving session was delivered any
-  notice, of any kind, after the notice's time and no later than the end of its
-  observation period: the later of the notice's time plus 60 minutes and the
-  end of its turn window. The turn, and the 30 or 60 minutes its action is
-  judged on, then hold what the agent did after it was shown a notice, so an
-  ``overlap`` notice is in no rate.
+  notice, of any kind, at any time up to the end of its observation period,
+  earlier deliveries included: the later of the notice's time plus 60 minutes
+  and the end of its turn window. The turn, and the 30 or 60 minutes its action
+  is judged on, then hold what the agent did after it was shown a notice, so an
+  ``overlap`` notice is in no rate. A session that has been shown a notice
+  gives no baseline from then on, which matters when notices are switched on
+  one at a time.
 
 Recompute
 
@@ -820,11 +822,12 @@ def actions(st: Store, n: Notice) -> tuple[bool, bool | None, bool]:
 
 def overlap(n: Notice, delivered_at: dict) -> bool:
     """Whether a before notice's session was delivered a notice, of any kind,
-    after the notice's time and no later than the end of its observation
-    period: the later of the notice's time plus 60 minutes and the end of its
-    turn window."""
+    at any time up to the end of its observation period, earlier deliveries
+    included: the later of the notice's time plus 60 minutes and the end of its
+    turn window. A session that has been shown a notice gives no baseline from
+    then on."""
     end = max(n.ts + OBSERVED_S, n.window_end or n.ts)
-    return n.period == "before" and any(n.ts < t <= end for t in delivered_at.get(n.session, ()))
+    return n.period == "before" and any(t <= end for t in delivered_at.get(n.session, ()))
 
 
 def judge(st: Store, n: Notice, now: float, delivered_at: dict) -> None:
