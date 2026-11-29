@@ -257,7 +257,8 @@ class TestSession:
     def test_session_start_records_repo_worktree_branch_and_ticket(self, db, repo):
         start(db, "s1", wt(repo, "a"), T)
         rid, info, status = session_record(db, "s1")
-        assert json.loads(info) == {"branch": "agent/abc-101-a", "ticket_from": "branch"} and status == "active"
+        assert json.loads(info) == {"branch": "agent/abc-101-a", "ticket_from": "branch", "at": {
+            "worktree": os.path.realpath(wt(repo, "a")), "branch": "agent/abc-101-a"}} and status == "active"
         assert links(db, rid, "ticket") == ["ABC-101"]
         assert links(db, rid, "repo") == [os.path.realpath(repo / ".git")]
         assert links(db, rid, "worktree") == [os.path.realpath(wt(repo, "a"))]
@@ -435,6 +436,48 @@ class TestWouldDeliver:
         start(db, "s2", wt(repo, "b"), T + MIN)
         start(db, "s2", wt(repo, "b"), T + 2 * MIN, source="compact")
         assert [d[3]["source"] for d in delivered(db, "session_start")] == ["startup", "compact"]
+
+    def test_a_session_that_moved_to_another_checkout_is_listed_where_it_is_now(self, db, repo):
+        """Codex run 1: the latest file activity outranked a later move of the
+        session's working directory, so a session that left a checkout looked
+        like quiet work in it."""
+        a, b = wt(repo, "a"), wt(repo, "b")
+        tool_ok(db, "s1", a, T, "Read", {"file_path": str(a / "src" / "app.py")}, "t1")
+        tool_ok(db, "s1", b, T + MIN, "Bash", {"command": "ls"}, "t2")
+        start(db, "s2", a, T + 8 * MIN)
+        assert [d[3]["sessions"] for d in delivered(db, "session_start")] == [[
+            {"worktree": "b", "seen_min": 7, "branch": "agent/abc-102-b", "tickets": ["ABC-101", "ABC-102"]}]]
+
+    def test_a_session_back_in_a_checkout_it_left_is_listed_there(self, db, repo):
+        """A link keeps the time it was first made, so the latest worktree link
+        placed a session that came back to a checkout in the one it had left."""
+        a, b = wt(repo, "a"), wt(repo, "b")
+        for n, cwd in enumerate((a, b, a)):
+            tool_ok(db, "s1", cwd, T + n * MIN, "Bash", {"command": "ls"}, f"t{n}")
+        start(db, "s2", b, T + 10 * MIN)
+        assert [d[3]["sessions"] for d in delivered(db, "session_start")] == [[
+            {"worktree": "a", "seen_min": 8, "branch": "agent/abc-101-a", "tickets": ["ABC-101", "ABC-102"]}]]
+
+    def test_a_branch_switch_inside_one_checkout_shows_the_new_branch_and_its_ticket(self, db, repo):
+        """Codex run 1: the branch was read once, when the session record was made."""
+        a = wt(repo, "a")
+        start(db, "s1", a, T)
+        git("-C", str(a), "checkout", "-q", "-b", "agent/abc-103-c")
+        tool_ok(db, "s1", a, T + MIN, "Bash", {"command": "ls"}, "t1")
+        start(db, "s2", wt(repo, "b"), T + 2 * MIN)
+        assert [d[3]["sessions"] for d in delivered(db, "session_start")] == [[
+            {"worktree": "a", "seen_min": 1, "branch": "agent/abc-103-c", "tickets": ["ABC-101", "ABC-103"]}]]
+
+    def test_a_session_that_left_the_repo_is_listed_where_it_last_worked_without_a_branch(self, db, repo, tmp_path):
+        """With its cwd outside any repo, a session is where its latest file work
+        was, and the branch of that checkout is not known."""
+        a, desk = wt(repo, "a"), tmp_path / "desk"
+        desk.mkdir()
+        edit(db, "s1", a, T, a / "src" / "app.py", "t1")
+        tool_ok(db, "s1", desk, T + MIN, "Bash", {"command": "ls"}, "t2")
+        start(db, "s2", wt(repo, "b"), T + 2 * MIN)
+        assert [d[3]["sessions"] for d in delivered(db, "session_start")] == [[
+            {"worktree": "a", "seen_min": 1, "tickets": ["ABC-101"], "files": ["src/app.py"]}]]
 
     def test_the_first_prompt_names_who_holds_its_ticket_or_has_edited_its_files(self, db, repo):
         a = wt(repo, "a")

@@ -5,13 +5,16 @@ Records
 
 * ``session``: one per session, made by the first hook the session fires
   (SessionStart, or any other event when the hooks were registered mid-session).
-  Links: session, repo, worktree, and ticket from the branch name or, failing
-  that, from the brief file or the first prompt. ``repo`` and ``worktree``
-  come from the session's cwd only, so a session started outside any git repo
-  has none. A repo whose files it touches with file tools from elsewhere is
-  linked as ``touched_repo``: a lead running from ~/Projects still appears in
-  that repo's roster without the repo becoming its own. ``info.branch`` holds
-  the branch. ``ts_end`` is the last time any hook saw the session.
+  Links: session, repo, worktree, and the ticket in the name of each branch it
+  has been on or, failing that, one from the brief file or the first prompt.
+  ``repo`` and ``worktree`` come from the session's cwd only, so a session
+  started outside any git repo has none. A repo whose files it touches with
+  file tools from elsewhere is linked as ``touched_repo``: a lead running from
+  ~/Projects still appears in that repo's roster without the repo becoming its
+  own. ``info.branch`` holds the branch it started on. ``info.at`` holds where
+  its latest hook call found it: the checkout its cwd is in and that
+  checkout's branch, or null when the cwd is outside any repo. ``ts_end`` is
+  the last time any hook saw the session.
 * ``activity``: one per successful file tool call on an existing repo file:
   ``edit`` (Edit, Write, MultiEdit, NotebookEdit) or ``read`` (Read). Links:
   session, repo, worktree and the file. A shell command adds no activity: what
@@ -27,14 +30,19 @@ Would deliver (one ``event`` row each, naming the records it would have shown)
 Only another agent is named (MUD-865 D24): a session working in another
 worktree, or one in the same worktree that is not ended and was seen in the
 last 5 minutes. A session that finished earlier in the same checkout is the
-same line of work. For a file, the worktree compared is the one its edit was
-made in. Each row's detail lists at most five sessions, then a count of the
-rest, and shows of each (D25) the folder of the worktree it last worked in,
-minutes since it was last seen, and up to three files it edited in this repo
-in the last 60 minutes. Its branch and tickets are shown only when it has
-worked in this repo and no other. A session in another repo is named only for
-a ticket the text names, and shows only that ticket, plus its repo and branch
-when it has worked in one repo.
+same line of work. A session is working in the checkout its cwd is in
+(``info.at``). With its cwd outside any repo it is working where its latest
+file activity or failure in the last 60 minutes was. With neither it has no
+known worktree, so it counts only while seen in the last 5 minutes. For a
+file, the worktree compared is the one its edit was made in. Each row's detail
+lists at most five sessions, then a count of the rest, and shows of each (D25)
+the folder of the worktree it is working in, minutes since it was last seen,
+and up to three files it edited in this repo in the last 60 minutes. Its
+tickets, and the branch recorded with its location, are shown only when it
+has worked in this repo and no other, and the branch only when the worktree
+shown is that location. A session in another repo is named only for a ticket
+the text names, and shows only that ticket, plus its repo and branch when it
+has worked in one repo.
 
 * ``session_start``: other agents seen in the last 60 minutes that run in this
   repo or touched its files. Logged again after resume and compaction, when
@@ -177,25 +185,32 @@ def handle(con, payload: dict, ts: float, t0: float, keys=(), db: str = "") -> N
 
 def _ensure_session(con, call: Call, ts: float):
     loc = rules.locate(call.cwd) if call.cwd else None
+    br = rules.branch(loc[3]) if loc else None
+    # Where this call finds the session: the checkout its cwd is in and that
+    # checkout's branch, or None when the cwd is outside any repo.
+    at = {"worktree": os.path.realpath(loc[2]), "branch": br} if loc else None
     row = con.execute("SELECT id FROM record WHERE kind = 'session' AND session_id = ?", (call.sid,)).fetchone()
     if row is None:
-        br = rules.branch(loc[3]) if loc else None
         ticket = rules.branch_ticket(br, call.keys)
         info = {"branch": br, "ticket_from": "branch" if ticket else None}
         agent_type = call.payload.get("agent_type") if call.hook == "SessionStart" else None
         if isinstance(agent_type, str) and agent_type:
             info["agent_type"] = agent_type
         rid = store.add_record(con, "session", ts, call.sid, ts_end=ts, action="started", status="active",
-                               info={k: v for k, v in info.items() if v})
-        store.add_links(con, rid, ts, [("session", call.sid), ("ticket", ticket)])
+                               info={**{k: v for k, v in info.items() if v}, "at": at})
+        store.add_links(con, rid, ts, [("session", call.sid)])
     else:
         rid = row[0]
         # Only a SessionStart (resume, clear, compact, fork) brings an ended
         # session back. A late event for an ended session leaves it ended.
-        con.execute("UPDATE record SET ts_end = ?, status = 'active' WHERE id = ? AND (status != 'ended' OR ?)",
-                    (ts, rid, call.hook == "SessionStart"))
+        con.execute("UPDATE record SET ts_end = ?, status = 'active',"
+                    " info = json_set(coalesce(info, '{}'), '$.at', json(?)) WHERE id = ? AND (status != 'ended' OR ?)",
+                    (ts, json.dumps(at) if at else None, rid, call.hook == "SessionStart"))
     if loc:
-        store.add_links(con, rid, ts, [("repo", loc[0]), ("worktree", os.path.realpath(loc[2]))])
+        # The ticket of the branch it is on now: a session that moves to another
+        # branch holds that ticket too.
+        store.add_links(con, rid, ts, [("repo", loc[0]), ("worktree", at["worktree"]),
+                                       ("ticket", rules.branch_ticket(br, call.keys))])
     return rid, loc
 
 
@@ -210,15 +225,21 @@ def _session_facts(con, sid: str):
     return row[0], row[1], row[2], json.loads(row[3]) if row[3] else {}
 
 
-def _worktree_now(con, sid: str, session_rid: int, since: float) -> str | None:
-    """Where a session is working: the worktree of its latest file activity or
-    failure since ``since``, else the worktree it was most recently first seen in."""
+def _worktree_now(con, sid: str, session_rid: int, info: dict, since: float) -> str | None:
+    """Where a session is working: the checkout its cwd was in at its latest
+    hook call (``info.at``). With its cwd outside any repo, the worktree of its
+    latest file activity or failure since ``since``, and with neither, no known
+    worktree. Only a record last seen before ``info.at`` was kept falls back to
+    its latest worktree link."""
+    at = info.get("at")
+    if at:
+        return at.get("worktree")
     row = con.execute(
         "SELECT w.key FROM link s JOIN record r ON r.id = s.record_id AND r.kind IN ('activity', 'failure')"
         " JOIN link w ON w.record_id = r.id AND w.type = 'worktree'"
         " WHERE s.type = 'session' AND s.key = ? AND s.ts >= ? ORDER BY s.ts DESC, r.id DESC LIMIT 1",
         (sid, since)).fetchone()
-    if row is None:
+    if row is None and "at" not in info:
         row = con.execute("SELECT key FROM link WHERE record_id = ? AND type = 'worktree' ORDER BY ts DESC LIMIT 1",
                           (session_rid,)).fetchone()
     return row[0] if row else None
@@ -262,18 +283,21 @@ def _shown(con, sid: str, repo_key: str | None, ts: float, matched=()) -> dict |
         return None
     rid, seen, _status, info = facts
     repos = [k for (k,) in con.execute("SELECT key FROM link WHERE record_id = ? AND type = 'repo'", (rid,))]
-    now = _worktree_now(con, sid, rid, ts - WINDOW_S)
+    now = _worktree_now(con, sid, rid, info, ts - WINDOW_S)
+    at = info.get("at") or {}
+    # The branch recorded with the session's location, and only when the worktree shown is that location.
+    branch = at.get("branch") if now and now == at.get("worktree") else None
     out = {"worktree": os.path.basename(now) if now else None,
            "seen_min": max(0, int((ts - seen) // 60)) if seen is not None else None}
     if repo_key and repos == [repo_key]:
-        out["branch"] = info.get("branch")
+        out["branch"] = branch
         out["tickets"] = sorted(k for (k,) in con.execute(
             "SELECT key FROM link WHERE record_id = ? AND type = 'ticket'", (rid,)))
     elif matched:
         out["tickets"] = sorted(matched)
         if len(repos) == 1:
             out["repo"] = rules.repo_name(repos[0])
-            out["branch"] = info.get("branch")
+            out["branch"] = branch
     if repo_key:
         out["files"] = _edited_files(con, sid, repo_key, ts - WINDOW_S)
     return {k: v for k, v in out.items() if v not in (None, [], "")}
@@ -287,19 +311,17 @@ def _on_session_start(con, call: Call, session, ts: float) -> dict:
     detail = {"source": source}
     if loc is None:
         return detail
-    ticket = rules.branch_ticket(rules.branch(loc[3]), call.keys)
-    if ticket:
-        store.add_links(con, rid, ts, [("ticket", ticket)])
     mine = os.path.realpath(loc[2])
     rows = con.execute(
-        "SELECT r.id, r.session_id, r.ts_end, r.status FROM record r WHERE r.kind = 'session' AND r.ts_end >= ?"
-        " AND r.session_id != ? AND r.status != 'ended'"
+        "SELECT r.id, r.session_id, r.ts_end, r.status, r.info FROM record r WHERE r.kind = 'session'"
+        " AND r.ts_end >= ? AND r.session_id != ? AND r.status != 'ended'"
         " AND EXISTS (SELECT 1 FROM link l WHERE l.record_id = r.id AND l.type IN ('repo', 'touched_repo')"
         " AND l.key = ?)"
         " ORDER BY r.ts_end DESC LIMIT ?",
         (ts - WINDOW_S, call.sid, loc[0], ROSTER_LIMIT)).fetchall()
-    others = [(orid, osid) for orid, osid, seen, status in rows
-              if _counts_as_other(mine, _worktree_now(con, osid, orid, ts - WINDOW_S), seen, status, ts)]
+    others = [(orid, osid) for orid, osid, seen, status, oinfo in rows
+              if _counts_as_other(mine, _worktree_now(con, osid, orid, json.loads(oinfo) if oinfo else {},
+                                                      ts - WINDOW_S), seen, status, ts)]
     if others:
         shown = others[:SHOWN_LIMIT]
         note = {"source": source, "repo": loc[1], "sessions": [_shown(con, osid, loc[0], ts) for _orid, osid in shown]}
@@ -349,12 +371,12 @@ def _holders(con, call: Call, rid: int, text: str, bases: list, ts: float, momen
     who: dict[str, set] = {}  # other session -> the tickets that matched it
     for t in tickets:
         rows = con.execute(
-            "SELECT r.id, r.session_id, r.ts_end, r.status FROM link l JOIN record r ON r.id = l.record_id"
+            "SELECT r.id, r.session_id, r.ts_end, r.status, r.info FROM link l JOIN record r ON r.id = l.record_id"
             " WHERE l.type = 'ticket' AND l.key = ? AND r.kind = 'session' AND r.session_id != ?"
             " AND r.ts_end >= ? AND r.status != 'ended' ORDER BY r.ts_end DESC",
             (t, call.sid, ts - WINDOW_S)).fetchall()
-        rows = [r for r in rows
-                if _counts_as_other(mine, _worktree_now(con, r[1], r[0], ts - WINDOW_S), r[2], r[3], ts)]
+        rows = [r for r in rows if _counts_as_other(
+            mine, _worktree_now(con, r[1], r[0], json.loads(r[4]) if r[4] else {}, ts - WINDOW_S), r[2], r[3], ts)]
         if rows:
             hit_tickets.append(t)
             shown += [r[0] for r in rows]
