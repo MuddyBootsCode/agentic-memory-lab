@@ -1,5 +1,5 @@
-"""Phase 2 handlers (MUD-850): write what a hook observed and log what Phase 3
-would have delivered (D14). Nothing is returned to the model.
+"""Phase 2 and 3 handlers (MUD-850, MUD-865): write what a hook observed, log
+what a notice would show (D14), and deliver that notice when its switch is on.
 
 Records
 
@@ -64,11 +64,51 @@ and branch when it has worked in one repo.
   working directory holds a brief, however the worker then reads it, or else
   at the first Read of a brief elsewhere.
 * ``same_file``: at a session's first read or edit of a file (D23), another
-  agent's edit of it within 60 minutes, once per session, file and other
-  session. A brief file never gives one: each worker has its own.
+  agent's edit of it within 60 minutes, logged once per session, file and other
+  session, and delivered once (see Delivered). A brief file never gives one:
+  each worker has its own.
 
 A row's detail holds only names the store already keeps: worktree and repo
 folder names, branches, tickets and repo-relative paths.
+
+Delivered (MUD-865 D26)
+
+Each notice has a switch in the ``config.json`` beside the store: ``roster``
+(``session_start``), ``holders`` (``first_prompt`` and ``brief_file``) and
+``same_file``. A switch is on only when it is the JSON value true, and the file
+is read on every hook call that logged a ``would_deliver`` row, so a change
+applies at once. For the rows a call logged whose switch is on, ``notice``
+renders the text from the row's detail, and the hook returns it as additional
+context at SessionStart, UserPromptSubmit or PostToolUse. A session that names
+no repo, worktree, branch, ticket or file is not listed, and a notice with no
+one to list is not delivered. A same-file notice that was logged and not
+delivered (its render failed, it did not fit, or its switch was off) is
+offered again at the next read or edit of the file, once D24 still holds,
+until it is delivered once. The roster and holders notices keep their moments
+and are not offered again. A notice is bounded by construction (``notice``)
+and is handed back whole or not at all: one hook call hands back at most 4,000
+characters, and a notice that does not fit is left out.
+
+A notice counts as delivered only once the hook has written and flushed it.
+``run`` returns a ``Delivery``: the JSON to print and what to log. The hook
+prints and flushes it, then ``confirm`` logs one ``delivered`` event per notice
+in a second short transaction. A write that fails logs nothing, so a same-file
+notice is offered again. A busy store at confirm is a skip counted in the side
+file: the notice was written but not logged, so a same-file notice may be
+offered once more. Two hook calls of one session on the same file that overlap
+(parallel tool calls, or the main agent and a subagent) can both find a
+same-file notice not yet delivered and both print it, so it is delivered at
+least once, not exactly once; its dedupe key keeps one ``delivered`` row. The
+``observed`` row counts what the call ``offered``, not
+what was delivered. A ``delivered`` event holds the moment, the dedupe key
+(same-file notices only), the length of the text, and the records of exactly
+the sessions its text lists: a session's own record when it is on a roster or
+holds a named ticket, its edits of the named files when it matched a file, and
+the other session's edit for a same-file notice. A session the text leaves
+out, past five or naming nothing, is not in it; the ``would_deliver`` row
+keeps every match. The text itself is not stored. A render that fails offers
+nothing, logs a ``hook_error`` with the exception's type, and keeps everything
+the call observed.
 
 Never stored: anything from shell command text, prompt text or tool output.
 The store keeps the repo-relative paths of files that exist, tickets with a
@@ -81,7 +121,7 @@ import json
 import os
 import time
 
-from swarm_memory import rules, store
+from swarm_memory import notice, rules, store
 
 WINDOW_S = 60 * 60
 ACTIVE_S = 5 * 60  # D24: a session in the same worktree counts while it was seen this recently
@@ -94,12 +134,17 @@ TOOL_HOOKS = ("PostToolUse", "PostToolUseFailure")
 # A store whose rows a migration rewrote is rewritten on a session hook, so the
 # rewrite never delays a tool call; when the store is busy a later one retries.
 PURGE_HOOKS = ("SessionStart", "SessionEnd")
+# The hooks whose output Claude Code reads as additional context (MUD-477 probe).
+DELIVER_HOOKS = ("SessionStart", "UserPromptSubmit", "PostToolUse")
+# The switch that turns each would-deliver moment into a delivered notice (MUD-865 D26).
+SWITCH = {"session_start": "roster", "first_prompt": "holders", "brief_file": "holders", "same_file": "same_file"}
 
 
-def run(raw: str, db_arg: str | None = None, t0: float | None = None, ts: float | None = None) -> None:
+def run(raw: str, db_arg: str | None = None, t0: float | None = None, ts: float | None = None) -> Delivery | None:
     """The hook body. Never raises. A busy store is a skip, counted in a side
     file. Any other exception is a ``hook_error`` event, or a line in a side file
-    when the store itself is what failed. ``ts`` overrides the clock in tests."""
+    when the store itself is what failed. ``ts`` overrides the clock in tests.
+    Returns the notice to print and confirm, or None."""
     t0 = time.perf_counter() if t0 is None else t0
     path = store.db_path(db_arg)
     ts = time.time() if ts is None else ts
@@ -112,15 +157,17 @@ def run(raw: str, db_arg: str | None = None, t0: float | None = None, ts: float 
         session_id = payload.get("session_id")
         con = store.connect(path)
         try:
-            handle(con, payload, ts, t0, store.ticket_keys(path), db=path)
+            delivery = handle(con, payload, ts, t0, store.ticket_keys(path), db=path)
             if hook in PURGE_HOOKS:
                 store.purge_freed_text(con)
         finally:
             con.close()
+        return delivery
     except store.Busy:
         _side(path, "skips", ts, hook, session_id, "busy")
     except Exception as exc:
         _record_error(path, ts, hook, session_id, exc)
+    return None
 
 
 def _side(path, name, ts, hook, session_id, what) -> None:
@@ -146,6 +193,69 @@ def _record_error(path, ts, hook, session_id, exc) -> None:
         _side(path, "errors", ts, hook, session_id if isinstance(session_id, str) else None, detail["type"])
 
 
+def _render(call: Call) -> tuple[str | None, list]:
+    """The text of the notices this call logged whose switch is on, and the
+    notices that text holds. Each is whole: one that did not fit in the total
+    is left out, and was not delivered. Pure apart from reading the switches."""
+    on = call.switches()
+    parts, notices = [], []
+    for moment, detail, per_session, key in call.notices:
+        if SWITCH.get(moment) not in on:
+            continue
+        part = notice.lines(moment, detail)
+        if part:
+            parts.append(part)
+            # The records of the sessions the text lists, and no others.
+            records = sorted({r for n in notice.listed(moment, detail) if n < len(per_session) for r in per_session[n]})
+            notices.append((moment, records, key))
+    text, included = notice.assemble(parts)
+    return text, [notices[n] for n in included]
+
+
+def output(hook, text) -> str | None:
+    """What the hook prints: the JSON that hands Claude Code a notice as additional context."""
+    if not text or hook not in DELIVER_HOOKS:
+        return None
+    return json.dumps({"hookSpecificOutput": {"hookEventName": hook, "additionalContext": text}})
+
+
+class Delivery:
+    """The notices one hook call offers: ``out``, the JSON the hook prints, and
+    what ``confirm`` logs once the hook has written and flushed it."""
+
+    def __init__(self, call: Call, ts: float, out: str, chars: int, kept: list):
+        self.out = out
+        self.db, self.ts, self.chars, self.kept = call.db, ts, chars, kept
+        self.hook, self.session_id, self.agent_id, self.tool = call.hook, call.sid, call.agent_id, call.tool
+
+
+def confirm(delivery: Delivery) -> None:
+    """Log the ``delivered`` rows of a notice the hook has written and flushed,
+    in a second short transaction. Never raises. A busy store is a skip counted
+    in the side file: the notice was written but is not logged as delivered, so
+    a same-file notice may be offered once more at a later read or edit."""
+    try:
+        con = store.connect(delivery.db)
+        try:
+            store.begin(con)
+            try:
+                for moment, records, key in delivery.kept:
+                    # The text itself is not stored: its length, and which records it named.
+                    store.log_event(con, "delivered", delivery.ts, hook=delivery.hook, session_id=delivery.session_id,
+                                    agent_id=delivery.agent_id, tool=delivery.tool, moment=moment, records=records,
+                                    dedupe=f"delivered|{key}" if key else None, detail={"chars": delivery.chars})
+                con.execute("COMMIT")
+            except BaseException:
+                con.execute("ROLLBACK")
+                raise
+        finally:
+            con.close()
+    except store.Busy:
+        _side(delivery.db, "skips", delivery.ts, delivery.hook, delivery.session_id, "busy")
+    except Exception as exc:
+        _record_error(delivery.db, delivery.ts, delivery.hook, delivery.session_id, exc)
+
+
 class Call:
     """The parts of a hook payload the handlers read."""
 
@@ -166,12 +276,21 @@ class Call:
         tuid = payload.get("tool_use_id")
         self.tool_use_id = tuid if isinstance(tuid, str) and tuid else None
         self.dedupe = None
+        # (moment, detail, records per listed session in the detail's order, dedupe key) of each notice this call logged
+        self.notices: list = []
+        self._switches: frozenset | None = None
+
+    def switches(self) -> frozenset:
+        """The notice switches (MUD-865 D26), read once per call and only when needed."""
+        if self._switches is None:
+            self._switches = store.deliver(self.db) if self.db else frozenset()
+        return self._switches
 
 
-def handle(con, payload: dict, ts: float, t0: float, keys=(), db: str = "") -> None:
+def handle(con, payload: dict, ts: float, t0: float, keys=(), db: str = "") -> Delivery | None:
     call = Call(payload, keys, db)
     if call.hook not in HOOKS or not isinstance(call.sid, str) or not call.sid:
-        return
+        return None
     store.begin(con)
     try:
         call_key = f"call|{call.sid}|{call.tool_use_id}" if call.tool_use_id and call.hook in TOOL_HOOKS else None
@@ -182,10 +301,23 @@ def handle(con, payload: dict, ts: float, t0: float, keys=(), db: str = "") -> N
             call.dedupe = call.dedupe or call_key
             session = _ensure_session(con, call, ts)
             detail = _HANDLERS[call.hook](con, call, session, ts)
+        text, kept = None, []
+        if call.notices:
+            try:
+                text, kept = _render(call)
+            except Exception as exc:
+                # A notice must never cost the observation: say nothing, count the error, keep the records.
+                store.log_event(con, "hook_error", ts, hook=call.hook, session_id=call.sid,
+                                detail={"type": rules.bare_name(type(exc).__name__)})
+        out = output(call.hook, text) if kept else None
+        if out:
+            # Offered, not yet delivered: confirm() logs the delivery once the hook has written it.
+            detail["offered"] = len(kept)
         store.log_event(con, "observed", ts, hook=call.hook, session_id=call.sid, agent_id=call.agent_id,
                         tool=call.tool, dedupe=call.dedupe, ms=(time.perf_counter() - t0) * 1000,
                         detail={k: v for k, v in detail.items() if v} or None)
         con.execute("COMMIT")
+        return Delivery(call, ts, out, len(text), kept) if out else None
     except BaseException:
         con.execute("ROLLBACK")
         raise
@@ -379,6 +511,7 @@ def _on_session_start(con, call: Call, session, ts: float) -> dict:
             note["more"] = len(others) - len(shown)
         store.log_event(con, "would_deliver", ts, hook=call.hook, session_id=call.sid, moment="session_start",
                         records=[orid for orid, _osid in shown], detail=note)
+        call.notices.append(("session_start", note, [[orid] for orid, _osid in shown], None))
     detail["roster"] = len(others)
     return detail
 
@@ -419,6 +552,7 @@ def _holders(con, call: Call, rid: int, text: str, bases: list, ts: float, momen
     hit_tickets: list[str] = []
     hit_files: list[str] = []
     who: dict[str, set] = {}  # other session -> the tickets that matched it
+    held: dict[str, list] = {}  # other session -> its session record for a ticket, its edits of the files
     for t in tickets:
         rows = con.execute(
             "SELECT r.id, r.session_id, r.ts_end, r.status, r.info FROM link l JOIN record r ON r.id = l.record_id"
@@ -432,6 +566,7 @@ def _holders(con, call: Call, rid: int, text: str, bases: list, ts: float, momen
             shown += [r[0] for r in rows]
             for r in rows:
                 who.setdefault(r[1], set()).add(t)
+                held.setdefault(r[1], []).append(r[0])
     for repo_k, _name, named_in, rel in files:
         # D25: a session in another repo is named only for a ticket, so a file
         # holder must work in this repo or have touched its files, as the roster
@@ -452,13 +587,14 @@ def _holders(con, call: Call, rid: int, text: str, bases: list, ts: float, momen
             latest.setdefault(other, (aid, seen, status, theirs))
         # D24 on each session's latest edit of the file only, as in _same_file. It
         # compares the worktree the named file was found in with that edit's.
-        held = {other: aid for other, (aid, seen, status, theirs) in latest.items()
-                if _counts_as_other(named_in, theirs, seen, status, ts)}
-        if held:
+        editors = {other: aid for other, (aid, seen, status, theirs) in latest.items()
+                   if _counts_as_other(named_in, theirs, seen, status, ts)}
+        if editors:
             hit_files.append(rel)
-            shown += list(held.values())
-            for other in held:
+            shown += list(editors.values())
+            for other, aid in editors.items():
                 who.setdefault(other, set())
+                held.setdefault(other, []).append(aid)
     if shown:
         people = list(who)[:SHOWN_LIMIT]
         note = {"tickets": hit_tickets, "files": hit_files,
@@ -467,6 +603,7 @@ def _holders(con, call: Call, rid: int, text: str, bases: list, ts: float, momen
             note["more"] = len(who) - len(people)
         store.log_event(con, "would_deliver", ts, hook=call.hook, session_id=call.sid, agent_id=call.agent_id,
                         tool=call.tool, moment=moment, records=sorted(set(shown)), detail=note)
+        call.notices.append((moment, note, [sorted(set(held[osid])) for osid in people], None))
     return {"tickets": len(tickets), "files": len(files), "held": len(set(shown))}
 
 
@@ -535,9 +672,15 @@ def _on_tool_success(con, call: Call, session, ts: float) -> dict:
 
 def _same_file(con, call: Call, desc: dict, ts: float) -> None:
     """Moment 3 (D23): at a session's first read or edit of a file, another
-    agent's edit of it in the last 60 minutes, once per session, file and other
-    session. Who counts as another agent is D24. A brief file never gives one:
-    each worker has its own, and a file key leaves out the checkout."""
+    agent's edit of it in the last 60 minutes, logged once per session, file and
+    other session. Who counts as another agent is D24. A brief file never gives
+    one: each worker has its own, and a file key leaves out the checkout.
+
+    Logged once and delivered once are apart. A logged pair stays pending until
+    a ``delivered`` row with its key exists, so at a later read or edit of the
+    file a pending pair whose switch is on is checked against D24 again, rebuilt
+    and offered again. While the switch is off a logged pair is skipped before
+    any further lookup."""
     for repo_key, name, mine, rel in desc["files"]:
         if os.path.basename(rel) in BRIEF_FILES:
             continue
@@ -553,16 +696,23 @@ def _same_file(con, call: Call, desc: dict, ts: float) -> None:
             latest.setdefault(other, (aid, ats, theirs))
         for other, (aid, ats, theirs) in latest.items():
             key = f"same_file|{call.sid}|{fk}|{other}"
-            if con.execute("SELECT 1 FROM event WHERE dedupe = ?", (key,)).fetchone():
+            logged = con.execute("SELECT 1 FROM event WHERE dedupe = ?", (key,)).fetchone()
+            # Logged once and delivered once are apart: a logged pair is pending
+            # until it was delivered. While its switch is off it costs nothing more.
+            if logged and ("same_file" not in call.switches()
+                           or con.execute("SELECT 1 FROM event WHERE dedupe = ?", (f"delivered|{key}",)).fetchone()):
                 continue
+            # D24 again on a retry: the other session may no longer count.
             facts = _session_facts(con, other)
             seen, status = (facts[1], facts[2]) if facts else (None, None)
             if not _counts_as_other(mine, theirs, seen, status, ts):
                 continue
-            store.log_event(con, "would_deliver", ts, hook=call.hook, session_id=call.sid, agent_id=call.agent_id,
-                            tool=call.tool, moment="same_file", records=[aid], dedupe=key,
-                            detail={"repo": name, "file": rel, "age_s": round(ts - ats), "at": desc["action"],
-                                    "other": _shown(con, other, repo_key, ts)})
+            detail = {"repo": name, "file": rel, "age_s": round(ts - ats), "at": desc["action"],
+                      "other": _shown(con, other, repo_key, ts)}
+            if not logged:
+                store.log_event(con, "would_deliver", ts, hook=call.hook, session_id=call.sid, agent_id=call.agent_id,
+                                tool=call.tool, moment="same_file", records=[aid], dedupe=key, detail=detail)
+            call.notices.append(("same_file", detail, [[aid]], key))
 
 
 def _on_tool_failure(con, call: Call, session, ts: float) -> dict:
