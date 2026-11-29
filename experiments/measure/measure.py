@@ -7,9 +7,11 @@ notice was followed by a visible reaction, before and after delivery.
 The store is read through SQLite: one read-only connection reads every table
 in one read transaction, so the counts come from one state of the store while
 hooks write to it. It writes nothing to the store or its WAL and never takes
-the write lock. Like any reader of a WAL store, it needs the store's ``-wal``
-and ``-shm`` files, and when they are missing SQLite creates them empty, so the
-store's folder must be writable.
+the write lock. The only thing a run can leave behind is an empty ``-shm`` and
+``-wal`` beside a store that had none, as any hook leaves while it is
+connected: SQLite creates them for every reader of a WAL store. In a folder
+that cannot be written the read fails, and the script exits 2 with one line
+that says so.
 
 Kinds and sources
 
@@ -299,15 +301,26 @@ class Store:
         return linked[-1][1] if linked else None
 
 
+class StoreUnreadable(Exception):
+    """SQLite could not open the store for reading."""
+
+
 def read_store(db: str) -> Store:
     """The store's rows from one read-only connection and one read transaction,
     so every table comes from the same state while hooks write to it."""
-    con = sqlite3.connect(f"file:{urllib.parse.quote(os.path.abspath(db))}?mode=ro", uri=True, isolation_level=None)
     try:
-        con.execute("BEGIN")
-        return Store(con)
-    finally:
-        con.close()
+        con = sqlite3.connect(f"file:{urllib.parse.quote(os.path.abspath(db))}?mode=ro", uri=True,
+                              isolation_level=None)
+        try:
+            con.execute("BEGIN")
+            return Store(con)
+        finally:
+            con.close()
+    except sqlite3.OperationalError as exc:
+        if (getattr(exc, "sqlite_errorcode", 0) & 0xFF) not in (sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_READONLY):
+            raise
+        raise StoreUnreadable(f"Cannot read the store at {db}: {exc}. SQLite creates its -wal and -shm files for"
+                              " every reader, so the store's folder must be writable.") from exc
 
 
 # ---------------------------------------------------------------- notices from the rows
@@ -910,7 +923,11 @@ def main(argv=None, now=None) -> int:
     if not os.path.exists(db):
         print(f"No store at {db}.", file=sys.stderr)
         return 2
-    res = measure(db, args.projects, now)
+    try:
+        res = measure(db, args.projects, now)
+    except StoreUnreadable as exc:
+        print(exc, file=sys.stderr)
+        return 2
     print(render(res, now))
     os.makedirs(args.out, exist_ok=True)
     ignore = os.path.join(args.out, ".gitignore")

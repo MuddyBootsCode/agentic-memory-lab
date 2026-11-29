@@ -656,6 +656,23 @@ class TestTableAndCommandLine:
             keeper.close()
         assert len(before) == 3 and after == before
 
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root can write a folder whatever its mode")
+    def test_a_store_in_a_folder_that_cannot_be_written_exits_2_with_one_line(self, db, alpha, beta, projects,
+                                                                              tmp_path, capsys):
+        """SQLite creates a WAL store's -wal and -shm files for every reader.
+        With neither left and a folder it cannot write, the read fails."""
+        three_notices(db, alpha, beta, projects)
+        assert not os.path.exists(db + "-wal") and not os.path.exists(db + "-shm")
+        folder = os.path.dirname(db)
+        os.chmod(folder, 0o500)
+        try:
+            code = measure.main(["--db", db, "--projects", str(projects), "--out", str(tmp_path / "out")], now=LATER)
+        finally:
+            os.chmod(folder, 0o700)
+        out, err = capsys.readouterr()
+        assert code == 2 and out == "" and len(err.splitlines()) == 1 and "folder must be writable" in err
+        assert not (tmp_path / "out").exists()
+
     def test_a_store_with_no_rows_prints_zeros_and_exits_0(self, db, projects, tmp_path, capsys):
         store.connect(db).close()
         code, out = cli(capsys, "--db", db, "--projects", str(projects), "--out", str(tmp_path / "out"))
