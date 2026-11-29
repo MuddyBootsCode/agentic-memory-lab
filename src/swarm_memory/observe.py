@@ -7,6 +7,9 @@ Records
   (SessionStart, or any other event when the hooks were registered mid-session).
   Links: session, repo, worktree, and the ticket in the name of each branch it
   has been on or, failing that, one from the brief file or the first prompt.
+  A ticket gained while the cwd is in a repo is also linked as ``ticket_in``,
+  keyed by that repo and the ticket, so a notice in one repo never shows a
+  ticket the session gained elsewhere.
   ``repo`` and ``worktree`` come from the session's cwd only, so a session
   started outside any git repo has none. A repo whose files it touches with
   file tools from elsewhere is linked as ``touched_repo``: a lead running from
@@ -42,9 +45,9 @@ session's edit was made in. Each row's detail lists at most five sessions,
 then a count of the rest, with every session in the window judged first, and
 shows of each (D25) the folder of the worktree it is working in, minutes
 since it was last seen, and up to three files it edited in this repo in the
-last 60 minutes. Its tickets, and the branch recorded with its location, are
-shown only when it has worked in this repo and no other, and the branch only
-when the worktree shown is that location. A session in another repo is named
+last 60 minutes. The tickets it gained in this repo, and the branch recorded
+with its location, are shown only when it has worked in this repo and no
+other, and the branch only when the worktree shown is that location. A session in another repo is named
 only for a ticket the text names, and shows only that ticket, plus its repo
 and branch when it has worked in one repo.
 
@@ -197,8 +200,8 @@ def _ensure_session(con, call: Call, ts: float):
     # None when the cwd is outside any repo.
     at = {"worktree": here, "branch": br,
           "since": was.get("since", ts) if was.get("worktree") == here else ts} if loc else None
+    ticket = rules.branch_ticket(br, call.keys)
     if row is None:
-        ticket = rules.branch_ticket(br, call.keys)
         info = {"branch": br, "ticket_from": "branch" if ticket else None}
         agent_type = call.payload.get("agent_type") if call.hook == "SessionStart" else None
         if isinstance(agent_type, str) and agent_type:
@@ -215,10 +218,15 @@ def _ensure_session(con, call: Call, ts: float):
                     (ts, json.dumps(at) if at else None, rid, call.hook == "SessionStart"))
     if loc:
         # The ticket of the branch it is on now: a session that moves to another
-        # branch holds that ticket too.
-        store.add_links(con, rid, ts, [("repo", loc[0]), ("worktree", at["worktree"]),
-                                       ("ticket", rules.branch_ticket(br, call.keys))])
+        # branch holds that ticket too, and the ticket belongs to this repo (D25).
+        store.add_links(con, rid, ts, [("repo", loc[0]), ("worktree", at["worktree"]), ("ticket", ticket),
+                                       ("ticket_in", _ticket_in(loc[0], ticket))])
     return rid, loc
+
+
+def _ticket_in(repo_key: str | None, ticket: str | None) -> str | None:
+    """The key of a ``ticket_in`` link: a ticket gained while the cwd was in this repo."""
+    return f"{repo_key}::{ticket}" if repo_key and ticket else None
 
 
 # ---------------------------------------------------------------- who counts, and what a notice shows
@@ -297,10 +305,10 @@ def _edited_files(con, sid: str, repo_key: str, since: float) -> list[str]:
 
 def _shown(con, sid: str, repo_key: str | None, ts: float, matched=()) -> dict | None:
     """D25: what a notice shows about another session, as names from the store.
-    Its branch and tickets are shown only when it has worked in this repo and
-    no other, so a ticket never crosses repos. A holder elsewhere is shown with
-    only the tickets that matched, and with its repo and branch when it has
-    worked in one repo."""
+    Its branch, and the tickets it gained in this repo, are shown only when it
+    has worked in this repo and no other, so a ticket never crosses repos. A
+    holder elsewhere is shown with only the tickets that matched, and with its
+    repo and branch when it has worked in one repo."""
     facts = _session_facts(con, sid)
     if facts is None:
         return None
@@ -314,8 +322,11 @@ def _shown(con, sid: str, repo_key: str | None, ts: float, matched=()) -> dict |
            "seen_min": max(0, int((ts - seen) // 60)) if seen is not None else None}
     if repo_key and repos == [repo_key]:
         out["branch"] = branch
-        out["tickets"] = sorted(k for (k,) in con.execute(
-            "SELECT key FROM link WHERE record_id = ? AND type = 'ticket'", (rid,)))
+        # Only the tickets it gained in this repo: one from a prompt above its
+        # repos stays out of this repo's notices (D25).
+        prefix = repo_key + "::"
+        out["tickets"] = sorted(k[len(prefix):] for (k,) in con.execute(
+            "SELECT key FROM link WHERE record_id = ? AND type = 'ticket_in'", (rid,)) if k.startswith(prefix))
     elif matched:
         out["tickets"] = sorted(matched)
         if len(repos) == 1:
@@ -387,7 +398,7 @@ def _holders(con, call: Call, rid: int, text: str, bases: list, ts: float, momen
     files = [fl for fl in (rules.file_location(p) for p in rules.named_files(text, bases))
              if fl and os.path.basename(fl[3]) not in BRIEF_FILES]
     if tickets and not con.execute("SELECT 1 FROM link WHERE record_id = ? AND type = 'ticket'", (rid,)).fetchone():
-        store.add_links(con, rid, ts, [("ticket", tickets[0])])
+        store.add_links(con, rid, ts, [("ticket", tickets[0]), ("ticket_in", _ticket_in(repo_key, tickets[0]))])
         con.execute("UPDATE record SET info = json_set(coalesce(info, '{}'), '$.ticket_from', ?) WHERE id = ?",
                     (source, rid))
     shown: list[int] = []

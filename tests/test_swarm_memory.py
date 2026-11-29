@@ -260,6 +260,7 @@ class TestSession:
         assert json.loads(info) == {"branch": "agent/abc-101-a", "ticket_from": "branch", "at": {
             "worktree": os.path.realpath(wt(repo, "a")), "branch": "agent/abc-101-a", "since": T}} and status == "active"
         assert links(db, rid, "ticket") == ["ABC-101"]
+        assert links(db, rid, "ticket_in") == [os.path.realpath(repo / ".git") + "::ABC-101"]
         assert links(db, rid, "repo") == [os.path.realpath(repo / ".git")]
         assert links(db, rid, "worktree") == [os.path.realpath(wt(repo, "a"))]
 
@@ -422,6 +423,26 @@ class TestWouldDeliver:
         start(db, "s2", wt(repo, "b"), T + 2 * MIN)
         (_, _, _, detail), = delivered(db, "session_start")
         assert detail["sessions"] == [{"worktree": "proj", "seen_min": 1, "files": ["src/app.py"]}]
+
+    def test_a_ticket_from_before_a_session_entered_this_repo_is_not_shown_on_its_roster(self, db, repo, tmp_path):
+        """Codex run 4: a lead prompted in a folder above its repos kept that
+        ticket when it entered one, and the roster showed it there (D25)."""
+        desk = tmp_path / "desk"
+        desk.mkdir()
+        start(db, "lead", desk, T)
+        fire(db, "UserPromptSubmit", "lead", desk, T + 1, prompt="Plan ABC-900 for the other project")
+        tool_ok(db, "lead", wt(repo, "a"), T + MIN, "Bash", {"command": "ls"}, "t1")
+        start(db, "s2", wt(repo, "b"), T + 2 * MIN)
+        assert [d[3]["sessions"] for d in delivered(db, "session_start")] == [[
+            {"worktree": "a", "seen_min": 1, "branch": "agent/abc-101-a", "tickets": ["ABC-101"]}]]
+
+    def test_a_ticket_a_prompt_gave_in_this_repo_is_shown_on_its_roster(self, db, repo):
+        """A ticket from a prompt or a brief belongs to the repo the cwd was in."""
+        start(db, "s1", repo, T)
+        fire(db, "UserPromptSubmit", "s1", repo, T + 1, prompt="Work on ABC-77")
+        start(db, "s2", wt(repo, "b"), T + 2 * MIN)
+        assert [d[3]["sessions"] for d in delivered(db, "session_start")] == [[
+            {"worktree": "proj", "seen_min": 1, "branch": "main", "tickets": ["ABC-77"]}]]
 
     def test_a_session_that_worked_in_two_repos_shows_no_ticket_or_branch(self, db, repo, tmp_path):
         """D25: its branch and ticket may belong to the other repo."""
