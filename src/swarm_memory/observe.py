@@ -80,9 +80,10 @@ applies at once. For the rows a call logged whose switch is on, ``notice``
 renders the text from the row's detail, and the hook returns it as additional
 context at SessionStart, UserPromptSubmit or PostToolUse. A session that names
 no repo, worktree, branch, ticket or file is not listed, and a notice with no
-one to list is not delivered. Each delivered notice logs a ``delivered`` event
-with the moment, the record ids, the dedupe key (same-file notices only) and
-the length of the text. The text itself is not stored. A render that fails
+one to list is not delivered, nor is one the 1,200-character cut removed
+entirely. Each delivered notice logs a ``delivered`` event with the moment, the
+record ids, the dedupe key (same-file notices only) and the length of the
+text. The text itself is not stored. A render that fails
 delivers nothing, logs a ``hook_error`` with the exception's type, and keeps
 everything the call observed.
 
@@ -169,8 +170,9 @@ def _record_error(path, ts, hook, session_id, exc) -> None:
 
 
 def _render(call: Call) -> tuple[str | None, list]:
-    """The text of the notices this call logged whose switch is on, and those
-    notices. Pure apart from reading the switches."""
+    """The text of the notices this call logged whose switch is on, and the
+    notices that text holds: one the length cut removed entirely was not
+    delivered. Pure apart from reading the switches."""
     on = store.deliver(call.db) if call.db else frozenset()
     kept, body = [], []
     for moment, detail, records, key in call.notices:
@@ -178,10 +180,13 @@ def _render(call: Call) -> tuple[str | None, list]:
             continue
         part = notice.lines(moment, detail)
         if part:
-            kept.append((moment, records, key))
+            kept.append((len(body), (moment, records, key)))
             body += part
     text = notice.assemble(body)
-    return (text, kept) if text else (None, [])
+    if not text:
+        return None, []
+    left = text.count("\n")  # body lines the cut left, after the header line
+    return text, [n for first, n in kept if first < left]
 
 
 def output(hook, text) -> str | None:

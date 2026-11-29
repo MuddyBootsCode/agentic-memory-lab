@@ -984,6 +984,18 @@ class TestDelivery:
         assert q(db, "SELECT detail FROM event WHERE kind = 'hook_error'") == [('{"type":"RuntimeError"}',)]
         assert len(delivered(db, "same_file")) == 1 and sent(db) == []
 
+    def test_a_notice_the_length_cut_removes_is_not_logged_as_delivered(self, db):
+        """Two notices in one call: the 1,200-character cut keeps the first and
+        drops every line of the second, so only the first was delivered."""
+        switch_on(db, "holders")
+        call = observe.Call({"hook_event_name": "UserPromptSubmit", "session_id": "s"}, db=db)
+        long = {"worktree": "w" * 120, "branch": "b" * 120, "seen_min": 1, "files": ["f" * 120] * 3}
+        call.notices = [("first_prompt", {"tickets": ["ABC-1"], "files": [], "sessions": [long] * 5}, [1], None),
+                        ("brief_file", {"tickets": ["ABC-1"], "files": [], "sessions": [long]}, [2], None)]
+        text, kept = observe._render(call)
+        assert len(text) <= 1200 and "your brief names" not in text
+        assert kept == [("first_prompt", [1], None)]
+
     def test_the_hook_prints_the_notice_as_json_and_exits_0(self, db, repo, monkeypatch, capsys):
         a, b = wt(repo, "a"), wt(repo, "b")
         switch_on(db, "roster")
