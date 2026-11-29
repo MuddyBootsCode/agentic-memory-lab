@@ -1,5 +1,5 @@
-"""Phase 2 handlers (MUD-850): write what a hook observed and log what Phase 3
-would have delivered (D14). Nothing is returned to the model.
+"""Phase 2 and 3 handlers (MUD-850, MUD-865): write what a hook observed, log
+what a notice would show (D14), and deliver that notice when its switch is on.
 
 Records
 
@@ -69,6 +69,22 @@ and branch when it has worked in one repo.
 
 A row's detail holds only names the store already keeps: worktree and repo
 folder names, branches, tickets and repo-relative paths.
+
+Delivered (MUD-865 D26)
+
+Each notice has a switch in the ``config.json`` beside the store: ``roster``
+(``session_start``), ``holders`` (``first_prompt`` and ``brief_file``) and
+``same_file``. A switch is on only when it is the JSON value true, and the file
+is read on every hook call that logged a ``would_deliver`` row, so a change
+applies at once. For the rows a call logged whose switch is on, ``notice``
+renders the text from the row's detail, and the hook returns it as additional
+context at SessionStart, UserPromptSubmit or PostToolUse. A session that names
+no repo, worktree, branch, ticket or file is not listed, and a notice with no
+one to list is not delivered. Each delivered notice logs a ``delivered`` event
+with the moment, the record ids, the dedupe key (same-file notices only) and
+the length of the text. The text itself is not stored. A render that fails
+delivers nothing, logs a ``hook_error`` with the exception's type, and keeps
+everything the call observed.
 
 Never stored: anything from shell command text, prompt text or tool output.
 The store keeps the repo-relative paths of files that exist, tickets with a

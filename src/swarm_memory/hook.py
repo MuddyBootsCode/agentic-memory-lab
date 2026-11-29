@@ -2,9 +2,11 @@
 """Phase 2 observe-and-log hook (MUD-850). One entry point for SessionStart,
 UserPromptSubmit, PostToolUse, PostToolUseFailure and SessionEnd.
 
-It reads the hook payload on stdin, writes records to the store, prints nothing
-and always exits 0, so it can neither fail nor block a tool call, and the model
-never sees it. Run it with ``python3 -I -S <path>/hook.py [--db PATH]``: ``-I``
+It reads the hook payload on stdin, writes records to the store and always
+exits 0, so it can neither fail nor block a tool call. It prints nothing unless
+a notice's switch is on in the ``config.json`` beside the store (MUD-865 D26)
+and there is something to say. It then prints one JSON object that hands Claude
+Code the notice as additional context. Run it with ``python3 -I -S <path>/hook.py [--db PATH]``: ``-I``
 and ``-S`` keep site-packages and environment variables out of a process that
 starts on every tool call. The store is ``--db``, else ``$SWARM_MEMORY_DB``,
 else ``~/.local/share/swarm-memory/observe.sqlite3``.

@@ -3,9 +3,10 @@
 Three tables (MUD-850 "Data store"):
 
 * ``event``: append-only log. One ``observed`` row per hook call with the time
-  the hook spent, one ``would_deliver`` row per notice Phase 3 would have shown,
-  naming the records it would have shown, and one ``hook_error`` row per
-  exception.
+  the hook spent, one ``would_deliver`` row per notice Phase 3 would show,
+  naming the records it would show, one ``delivered`` row per notice handed to
+  the model (its moment, records, key and text length, never the text), and
+  one ``hook_error`` row per exception.
 * ``record``: what was observed. ``session`` (one per session, ``ts_end`` is the
   last time a hook saw it), ``activity`` (a file tool call on a repo file) and
   ``failure`` (a failed tool call).
@@ -111,8 +112,9 @@ CONFIG_NAME = "config.json"
 
 def config_path(db: str) -> str:
     """The local settings file beside the store, such as
-    ``{"ticket_keys": ["ABC", "XYZ"]}``. Ticket prefixes live here, never in
-    the repo."""
+    ``{"ticket_keys": ["ABC", "XYZ"], "deliver": {"roster": true}}``. Ticket
+    prefixes and the notice switches (``deliver``) live here, never in the
+    repo."""
     return os.path.join(os.path.dirname(db) or ".", CONFIG_NAME)
 
 
