@@ -258,7 +258,7 @@ class TestSession:
         start(db, "s1", wt(repo, "a"), T)
         rid, info, status = session_record(db, "s1")
         assert json.loads(info) == {"branch": "agent/abc-101-a", "ticket_from": "branch", "at": {
-            "worktree": os.path.realpath(wt(repo, "a")), "branch": "agent/abc-101-a"}} and status == "active"
+            "worktree": os.path.realpath(wt(repo, "a")), "branch": "agent/abc-101-a", "since": T}} and status == "active"
         assert links(db, rid, "ticket") == ["ABC-101"]
         assert links(db, rid, "repo") == [os.path.realpath(repo / ".git")]
         assert links(db, rid, "worktree") == [os.path.realpath(wt(repo, "a"))]
@@ -478,6 +478,32 @@ class TestWouldDeliver:
         start(db, "s2", wt(repo, "b"), T + 2 * MIN)
         assert [d[3]["sessions"] for d in delivered(db, "session_start")] == [[
             {"worktree": "a", "seen_min": 1, "tickets": ["ABC-101"], "files": ["src/app.py"]}]]
+
+    def test_a_session_whose_cwd_stays_put_is_placed_where_it_edits(self, db, repo):
+        """From the live log: 6 of 69 sessions with a cwd in a repo worked by path
+        in a checkout their cwd was never in. An edit made since its cwd got to a
+        checkout places a session where the edit was (D24), so a quiet one that
+        edited this checkout from another is the same line of work, and its
+        cwd's branch is not shown."""
+        a = wt(repo, "a")
+        start(db, "s1", repo, T)
+        edit(db, "s1", repo, T + MIN, a / "src" / "app.py", "t1")
+        start(db, "s2", wt(repo, "b"), T + 2 * MIN)
+        assert [d[3]["sessions"] for d in delivered(db, "session_start")] == [[
+            {"worktree": "a", "seen_min": 1, "files": ["src/app.py"]}]]
+        fire(db, "SessionEnd", "s2", wt(repo, "b"), T + 3 * MIN, reason="other")
+        start(db, "s3", a, T + 13 * MIN)
+        assert [d[0] for d in delivered(db, "session_start")] == ["s2"]
+
+    def test_a_read_in_another_checkout_does_not_move_a_session_from_its_cwd(self, db, repo):
+        """Reading a file elsewhere is not working there. Shell calls leave no
+        activity, so a read would keep a session placed away from its cwd."""
+        a, b = wt(repo, "a"), wt(repo, "b")
+        start(db, "s1", a, T)
+        tool_ok(db, "s1", a, T + MIN, "Read", {"file_path": str(b / "src" / "app.py")}, "t1")
+        start(db, "s2", b, T + 2 * MIN)
+        assert [d[3]["sessions"] for d in delivered(db, "session_start")] == [[
+            {"worktree": "a", "seen_min": 1, "branch": "agent/abc-101-a", "tickets": ["ABC-101"]}]]
 
     def test_the_first_prompt_names_who_holds_its_ticket_or_has_edited_its_files(self, db, repo):
         a = wt(repo, "a")

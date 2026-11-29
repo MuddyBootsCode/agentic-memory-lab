@@ -12,9 +12,9 @@ Records
   file tools from elsewhere is linked as ``touched_repo``: a lead running from
   ~/Projects still appears in that repo's roster without the repo becoming its
   own. ``info.branch`` holds the branch it started on. ``info.at`` holds where
-  its latest hook call found it: the checkout its cwd is in and that
-  checkout's branch, or null when the cwd is outside any repo. ``ts_end`` is
-  the last time any hook saw the session.
+  its latest hook call found it: the checkout its cwd is in, that checkout's
+  branch, and since when its cwd has been in it, or null when the cwd is
+  outside any repo. ``ts_end`` is the last time any hook saw the session.
 * ``activity``: one per successful file tool call on an existing repo file:
   ``edit`` (Edit, Write, MultiEdit, NotebookEdit) or ``read`` (Read). Links:
   session, repo, worktree and the file. A shell command adds no activity: what
@@ -31,9 +31,11 @@ Only another agent is named (MUD-865 D24): a session working in another
 worktree, or one in the same worktree that is not ended and was seen in the
 last 5 minutes. A session that finished earlier in the same checkout is the
 same line of work. A session is working in the checkout its cwd is in
-(``info.at``). With its cwd outside any repo it is working where its latest
-file activity or failure in the last 60 minutes was. With neither it has no
-known worktree, so it counts only while seen in the last 5 minutes. For a
+(``info.at``), unless it has edited a file in the last 60 minutes since its
+cwd got there: then it is working where its latest edit was. A read elsewhere
+does not move it. With its cwd outside any repo it is working where its
+latest file activity or failure in the last 60 minutes was. With neither it
+has no known worktree, so it counts only while seen in the last 5 minutes. For a
 file, the worktree compared is the one its edit was made in. Each row's detail
 lists at most five sessions, then a count of the rest, and shows of each (D25)
 the folder of the worktree it is working in, minutes since it was last seen,
@@ -186,10 +188,14 @@ def handle(con, payload: dict, ts: float, t0: float, keys=(), db: str = "") -> N
 def _ensure_session(con, call: Call, ts: float):
     loc = rules.locate(call.cwd) if call.cwd else None
     br = rules.branch(loc[3]) if loc else None
-    # Where this call finds the session: the checkout its cwd is in and that
-    # checkout's branch, or None when the cwd is outside any repo.
-    at = {"worktree": os.path.realpath(loc[2]), "branch": br} if loc else None
-    row = con.execute("SELECT id FROM record WHERE kind = 'session' AND session_id = ?", (call.sid,)).fetchone()
+    here = os.path.realpath(loc[2]) if loc else None
+    row = con.execute("SELECT id, info FROM record WHERE kind = 'session' AND session_id = ?", (call.sid,)).fetchone()
+    was = (json.loads(row[1]) if row and row[1] else {}).get("at") or {}
+    # Where this call finds the session: the checkout its cwd is in, that
+    # checkout's branch, and since when its cwd has been in that checkout.
+    # None when the cwd is outside any repo.
+    at = {"worktree": here, "branch": br,
+          "since": was.get("since", ts) if was.get("worktree") == here else ts} if loc else None
     if row is None:
         ticket = rules.branch_ticket(br, call.keys)
         info = {"branch": br, "ticket_from": "branch" if ticket else None}
@@ -227,13 +233,20 @@ def _session_facts(con, sid: str):
 
 def _worktree_now(con, sid: str, session_rid: int, info: dict, since: float) -> str | None:
     """Where a session is working: the checkout its cwd was in at its latest
-    hook call (``info.at``). With its cwd outside any repo, the worktree of its
-    latest file activity or failure since ``since``, and with neither, no known
+    hook call (``info.at``), unless it has edited a file since its cwd got
+    there, which places it where its latest edit was (D24). A read elsewhere
+    does not move it. With its cwd outside any repo, the worktree of its latest
+    file activity or failure since ``since``, and with neither, no known
     worktree. Only a record last seen before ``info.at`` was kept falls back to
     its latest worktree link."""
     at = info.get("at")
     if at:
-        return at.get("worktree")
+        row = con.execute(
+            "SELECT w.key FROM link s JOIN record r ON r.id = s.record_id AND r.kind = 'activity' AND r.action = 'edit'"
+            " JOIN link w ON w.record_id = r.id AND w.type = 'worktree'"
+            " WHERE s.type = 'session' AND s.key = ? AND s.ts >= ? ORDER BY s.ts DESC, r.id DESC LIMIT 1",
+            (sid, max(since, at.get("since", float("inf"))))).fetchone()
+        return row[0] if row else at.get("worktree")
     row = con.execute(
         "SELECT w.key FROM link s JOIN record r ON r.id = s.record_id AND r.kind IN ('activity', 'failure')"
         " JOIN link w ON w.record_id = r.id AND w.type = 'worktree'"
