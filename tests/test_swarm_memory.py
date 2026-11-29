@@ -554,6 +554,18 @@ class TestWouldDeliver:
         assert [d[3]["sessions"] for d in delivered(db, "session_start") if d[0] == "worker"] == [[
             {"worktree": "proj", "seen_min": 8, "branch": "main"}]]
 
+    def test_a_lead_outside_any_repo_is_placed_by_its_code_work_not_its_brief(self, db, repo, tmp_path):
+        """Codex run 6: with the cwd outside every repo, the latest file activity
+        places a session, and a brief it wrote counted as that activity."""
+        a, b, desk = wt(repo, "a"), wt(repo, "b"), tmp_path / "desk"
+        desk.mkdir()
+        (b / "SWARM_BRIEF.md").write_text("Brief.\n")
+        edit(db, "lead", desk, T, a / "src" / "app.py", "t1")
+        tool_ok(db, "lead", desk, T + MIN, "Write", {"file_path": str(b / "SWARM_BRIEF.md"), "content": "x"}, "t2")
+        start(db, "worker", b, T + 8 * MIN)
+        assert [d[3]["sessions"] for d in delivered(db, "session_start") if d[0] == "worker"] == [[
+            {"worktree": "a", "seen_min": 7, "files": ["src/app.py"]}]]
+
     def test_a_read_in_another_checkout_does_not_move_a_session_from_its_cwd(self, db, repo):
         """Reading a file elsewhere is not working there. Shell calls leave no
         activity, so a read would keep a session placed away from its cwd."""

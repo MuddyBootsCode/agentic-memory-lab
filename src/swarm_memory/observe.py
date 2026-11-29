@@ -36,10 +36,11 @@ last 5 minutes. A session that finished earlier in the same checkout is the
 same line of work. A session is working in the checkout its cwd is in
 (``info.at``), unless it has edited a file in the last 60 minutes since its
 cwd got there: then it is working where its latest edit was. A read elsewhere
-does not move it, nor does a brief it wrote for a worker. With its cwd
-outside any repo it is working where its
-latest file activity or failure in the last 60 minutes was. With neither it
-has no known worktree, so it counts only while seen in the last 5 minutes. The
+does not move it. With its cwd outside any repo it is working where its
+latest file activity or failure in the last 60 minutes was. A brief file
+never places a session: a brief hands out work, it is not work in the
+worktree it was written to. With neither it has no known worktree, so it
+counts only while seen in the last 5 minutes. The
 same rule places the session a roster or a ticket lookup is for. For a file,
 the worktree the file was found in is compared with the one the other
 session's edit was made in. Each row's detail lists at most five sessions,
@@ -241,15 +242,20 @@ def _session_facts(con, sid: str):
     return row[0], row[1], row[2], json.loads(row[3]) if row[3] else {}
 
 
+def _is_brief(file_key: str | None) -> bool:
+    """Whether a ``file`` link names a brief file. A brief hands out work: it is
+    not work in the worktree it was written to."""
+    return file_key is not None and os.path.basename(file_key.split("::", 1)[-1]) in BRIEF_FILES
+
+
 def _worktree_now(con, sid: str, session_rid: int, info: dict, since: float) -> str | None:
     """Where a session is working: the checkout its cwd was in at its latest
     hook call (``info.at``), unless it has edited a file since its cwd got
     there, which places it where its latest edit was (D24). A read elsewhere
-    does not move it, nor does a brief it wrote: a brief hands out work, it is
-    not work in that worktree. With its cwd outside any repo, the worktree of
-    its latest file activity or failure since ``since``, and with neither, no
-    known worktree. Only a record last seen before ``info.at`` was kept falls
-    back to its latest worktree link."""
+    does not move it. With its cwd outside any repo, the worktree of its latest
+    file activity or failure since ``since``, and with neither, no known
+    worktree. A brief file never places a session. Only a record last seen
+    before ``info.at`` was kept falls back to its latest worktree link."""
     at = info.get("at")
     if at:
         for worktree, file_key in con.execute(
@@ -259,14 +265,16 @@ def _worktree_now(con, sid: str, session_rid: int, info: dict, since: float) -> 
                 " JOIN link f ON f.record_id = r.id AND f.type = 'file'"
                 " WHERE s.type = 'session' AND s.key = ? AND s.ts >= ? ORDER BY s.ts DESC, r.id DESC",
                 (sid, max(since, at.get("since", float("inf"))))):
-            if os.path.basename(file_key.split("::", 1)[-1]) not in BRIEF_FILES:
+            if not _is_brief(file_key):
                 return worktree
         return at.get("worktree")
-    row = con.execute(
-        "SELECT w.key FROM link s JOIN record r ON r.id = s.record_id AND r.kind IN ('activity', 'failure')"
+    # A failed shell command has no file link, so the file link is optional.
+    row = next(((worktree,) for worktree, file_key in con.execute(
+        "SELECT w.key, f.key FROM link s JOIN record r ON r.id = s.record_id AND r.kind IN ('activity', 'failure')"
         " JOIN link w ON w.record_id = r.id AND w.type = 'worktree'"
-        " WHERE s.type = 'session' AND s.key = ? AND s.ts >= ? ORDER BY s.ts DESC, r.id DESC LIMIT 1",
-        (sid, since)).fetchone()
+        " LEFT JOIN link f ON f.record_id = r.id AND f.type = 'file'"
+        " WHERE s.type = 'session' AND s.key = ? AND s.ts >= ? ORDER BY s.ts DESC, r.id DESC",
+        (sid, since)) if not _is_brief(file_key)), None)
     if row is None and "at" not in info:
         row = con.execute("SELECT key FROM link WHERE record_id = ? AND type = 'worktree' ORDER BY ts DESC LIMIT 1",
                           (session_rid,)).fetchone()
