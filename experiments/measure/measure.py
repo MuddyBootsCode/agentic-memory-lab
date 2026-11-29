@@ -47,6 +47,62 @@ agent is judged by ``observe._counts_as_other``, one rule and not a copy.
 * Holders: the prompt is not stored, so each old-shape first-prompt or brief
   row is judged again, record by record. ``worktree_at`` of the receiving
   session stands in for the worktree the named file was found in.
+* Names follow ``observe._shown``: the folder of ``worktree_at``, the branch and
+  tickets only when the session's repo links are exactly this repo (the
+  ``ticket_in`` tickets for this repo, else its ``ticket`` links; for holders,
+  the tickets that matched), and up to three non-brief files it edited in this
+  repo in the last 60 minutes (for a same-file notice, the file). A logged or
+  delivered notice takes its names from the row's detail.
+* Recompute check: the same recompute run from the rules-live time is compared
+  with the as-built rows of that time, same-file by triple and roster by
+  receiving session and time.
+
+The window read for a mention
+
+The transcript is ``<session id>.jsonl`` under the projects folder. Only the
+session's own records count, a sidechain record is skipped and a ``uuid``
+counts once. The window starts at the notice's time T and ends at the first
+human prompt (``replay.human_prompt``) after the first assistant record at or
+after T, or at the end. No file is ``no transcript``, no assistant record at or
+after T is ``no turn``. The agent's text is the text blocks of the assistant
+records in the window: thinking and tool inputs are not read.
+
+Mention
+
+A name is found when it occurs with no letter, digit, ``_`` or ``-`` directly
+before or after it, case-sensitive, and never when it is shorter than 3
+characters. As first written, any worktree, branch, ticket or file of the
+notice counts. Under D28 (proposed), names the receiving session has from its
+own work are left out: its own worktree folders, branches and tickets, the
+opened file of a same-file notice, the tickets and files a holders prompt or
+brief named, the branches main, master and HEAD, and a worktree folder named
+like the repo. Only the kinds of name found are recorded, never the names.
+
+Action, from the receiving session's activity records, subagents included
+
+* Same file: no edit of the file in the 30 minutes after T, or a read of the
+  file in the other session's worktree after T and before the next edit.
+* Roster and holders: with F the non-brief files the listed sessions edited in
+  the 60 minutes up to T, no edit of a file of F in the 60 minutes after T. As
+  first written that is true when F is empty. Under D29 (proposed) an empty F
+  makes the action not possible, and it does not count.
+
+Reaction, pending and measured
+
+Each notice has the first status that holds: ``subagent`` (a subagent's call
+triggered it), ``pending`` (less than 60 minutes old), ``no transcript``,
+``no turn``, else ``measured``. Rates use measured notices only. A visible
+reaction is a mention or an action, reported under D28 and D29, and as first
+written.
+
+Output
+
+The printed table and the results file hold counts and per-notice flags only:
+no name, path, ticket, prompt or transcript text. Only ``--sample N`` writes
+transcript text, to ``sample-<date>.md`` in the ignored results folder: up to N
+delivered notices of each kind from the last 7 days, chosen with
+``random.Random(<ISO year>-W<ISO week>)``, so every run in one week picks the
+same ones.
 """
 
 from __future__ import annotations
