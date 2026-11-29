@@ -41,9 +41,12 @@ agent is judged by ``observe._counts_as_other``, one rule and not a copy.
 * Same file: walking the activity records in time order, the first touch at
   which another session's latest edit of the file in the 60 minutes before
   counts gives one notice per receiving session, file and other session.
-* Roster: each SessionStart of a session with a repo link lists the other
-  sessions seen in the last 60 minutes, not ended, linked to that repo by T and
-  counting as another agent, most recently seen first. It shows five.
+* Roster: each old-shape session-start row is judged again, record by
+  record. The session of a record is kept when it was seen in the last 60
+  minutes, has not ended and counts as another agent, with ``worktree_at`` of
+  both sessions. Listed are the kept sessions, most recently seen first, and
+  five are shown. The repo, for the names, is the receiving session's latest
+  ``repo`` link added by T.
 * Holders: the prompt is not stored, so each old-shape first-prompt or brief
   row is judged again, record by record. ``worktree_at`` of the receiving
   session stands in for the worktree the named file was found in.
@@ -53,9 +56,10 @@ agent is judged by ``observe._counts_as_other``, one rule and not a copy.
   the tickets that matched), and up to three non-brief files it edited in this
   repo in the last 60 minutes (for a same-file notice, the file). A logged or
   delivered notice takes its names from the row's detail.
-* Recompute check: the same recompute run from the rules-live time is compared
-  with the as-built rows of that time, same-file by triple and roster by
-  receiving session and time.
+* Recompute check, from the rules-live time: the same-file recompute is
+  compared with the as-built rows by triple. The roster check is one-sided: of
+  the sessions each as-built roster row names, how many also count under
+  ``worktree_at``, ``seen_at`` and ``ended_at`` at the row's time.
 
 The window read for a mention
 
@@ -225,14 +229,12 @@ class Store:
         self.sessions = {r[4]: r[0] for r in self.records.values() if r[1] == "session"}
         self.observed = collections.defaultdict(list)  # session -> times of the hook calls that saw it
         self.bounds = collections.defaultdict(list)  # session -> [(time, ended)] of SessionStart and SessionEnd
-        self.starts = []  # (time, session, agent) of each SessionStart
-        for _eid, ts, kind, hook, sid, agent, _m, _r, _k, detail in self.events:
+        for _eid, ts, kind, hook, sid, _agent, _m, _r, _k, detail in self.events:
             if kind != "observed" or not sid or detail.get("duplicate"):
                 continue
             self.observed[sid].append(ts)
             if hook == "SessionStart":
                 self.bounds[sid].append((ts, False))
-                self.starts.append((ts, sid, agent))
             elif hook == "SessionEnd":
                 self.bounds[sid].append((ts, True))
         self.acts = sorted(
@@ -293,9 +295,6 @@ class Store:
     def repo_at(self, sid, ts) -> str | None:
         linked = self.session_links(sid, "repo", ts)
         return linked[-1][1] if linked else None
-
-    def linked_to(self, sid, repo, ts) -> bool:
-        return any(key == repo for typ in ("repo", "touched_repo") for _t, key in self.session_links(sid, typ, ts))
 
 
 # ---------------------------------------------------------------- notices from the rows
@@ -443,24 +442,32 @@ def _active(st: Store, sid, ts) -> float | None:
     return seen if seen is not None and seen >= ts - WINDOW_S and not st.ended_at(sid, ts) else None
 
 
-def recompute_roster(st: Store, lo: float, hi: float) -> list:
+def _counts(st: Store, mine, other, ts) -> float | None:
+    """When ``other`` was seen, if at ``ts`` it counts as another agent to a
+    session working in ``mine``."""
+    seen = _active(st, other, ts)
+    if seen is not None and observe._counts_as_other(mine, st.worktree_at(other, ts), seen, "active", ts):
+        return seen
+    return None
+
+
+def _sessions_named(st: Store, records, sid) -> list:
+    return list(dict.fromkeys(s for s in (st.session_of(r) for r in records) if s and s != sid))
+
+
+def recompute_roster(st: Store, hi: float) -> list:
     out = []
-    for ts, sid, agent in st.starts:
-        if not (lo <= ts < hi):
+    for _eid, ts, kind, _h, sid, agent, moment, records, _k, detail in st.events:
+        if kind != "would_deliver" or moment != "session_start" or _as_built(moment, detail) or ts >= hi:
             continue
-        repo = st.repo_at(sid, ts)
-        if not repo:
-            continue
-        mine = st.worktree_at(sid, ts)
-        found = []
-        for other in st.sessions:
-            seen = _active(st, other, ts) if other != sid else None
-            if seen is None or not st.linked_to(other, repo, ts):
-                continue
-            if observe._counts_as_other(mine, st.worktree_at(other, ts), seen, "active", ts):
+        mine, found = st.worktree_at(sid, ts), []
+        for other in _sessions_named(st, records, sid):
+            seen = _counts(st, mine, other, ts)
+            if seen is not None:
                 found.append((-seen, other))
         listed = [other for _s, other in sorted(found)]
         if listed:
+            repo = st.repo_at(sid, ts)
             names = _union(shown(st, o, repo, ts) for o in listed[:SHOWN_LIMIT])
             out.append(Notice("roster", "before", "recomputed", ts, sid, agent is not None, listed, names, repo=repo))
     return out
@@ -496,15 +503,22 @@ def recompute_holders(st: Store, hi: float) -> list:
 
 
 def recompute_check(st: Store, rules_live) -> dict:
-    """The recompute run from the rules-live time, against the as-built rows of that time."""
+    """From the rules-live time. ``same_file``: (logged, recomputed, both), by
+    triple. ``roster``: (also count, listed), the sessions the as-built roster
+    rows name and how many of them also count at the row's time."""
     if rules_live is None:
-        return {"same_file": (0, 0, 0), "roster": (0, 0, 0)}
+        return {"same_file": (0, 0, 0), "roster": (0, 0)}
     built = [e for e in as_built_rows(st) if e[1] >= rules_live]
-    logged = {"same_file": {_triple(e[8]) for e in built if e[6] == "same_file"},
-              "roster": {(e[4], e[1]) for e in built if e[6] == "session_start"}}
-    again = {"same_file": {(n.session, n.file, n.listed[0]) for n in recompute_same_file(st, rules_live, NEVER)},
-             "roster": {(n.session, n.ts) for n in recompute_roster(st, rules_live, NEVER)}}
-    return {k: (len(logged[k]), len(again[k]), len(logged[k] & again[k])) for k in ("same_file", "roster")}
+    logged = {_triple(e[8]) for e in built if e[6] == "same_file"}
+    again = {(n.session, n.file, n.listed[0]) for n in recompute_same_file(st, rules_live, NEVER)}
+    listed = also = 0
+    for _eid, ts, _k, _h, sid, _agent, moment, records, _d, _detail in built:
+        if moment == "session_start":
+            mine = st.worktree_at(sid, ts)
+            for other in _sessions_named(st, records, sid):
+                listed += 1
+                also += _counts(st, mine, other, ts) is not None
+    return {"same_file": (len(logged), len(again), len(logged & again)), "roster": (also, listed)}
 
 
 # ---------------------------------------------------------------- the window and the mention
@@ -711,7 +725,7 @@ def measure(db: str, projects: str, now: float) -> Result:
     built = as_built_rows(st)
     rules_live = min((e[1] for e in built), default=None)
     hi = rules_live if rules_live is not None else NEVER
-    recomputed = recompute_same_file(st, -NEVER, hi) + recompute_roster(st, -NEVER, hi) + recompute_holders(st, hi)
+    recomputed = recompute_same_file(st, -NEVER, hi) + recompute_roster(st, hi) + recompute_holders(st, hi)
     triples = {(n.session, n.file, n.listed[0]) for n in recomputed if n.kind == "same_file"}
     notices, switch_on = from_rows(st, triples)
     notices += recomputed
@@ -775,7 +789,7 @@ def render(res: Result, now: float) -> str:
     else:
         sf, ro = res.check["same_file"], res.check["roster"]
         lines.append(f"Recompute check since {_utc(res.rules_live)} UTC: same_file logged {sf[0]}, recomputed {sf[1]},"
-                     f" both {sf[2]}. roster logged {ro[0]}, recomputed {ro[1]}, both {ro[2]}.")
+                     f" both {sf[2]}. roster listed sessions that also count: {ro[0]} of {ro[1]}.")
     return "\n".join(lines)
 
 
@@ -787,7 +801,8 @@ def results(res: Result, now: float) -> dict:
             "rules_live": _iso(res.rules_live), "switch_on": {k: _iso(v) for k, v in res.switch_on.items()},
             "counts": [{"kind": k, "period": label, **c} for k, label, c in table_rows(res)],
             "mentions_by_kind": {k: {"d28": a, "first_written": b} for k, (a, b) in mentions_by_kind(res).items()},
-            "recompute_check": {k: dict(zip(("logged", "recomputed", "both"), v)) for k, v in res.check.items()},
+            "recompute_check": {"same_file": dict(zip(("logged", "recomputed", "both"), res.check["same_file"])),
+                                "roster": dict(zip(("also_count", "listed"), res.check["roster"]))},
             "notices": [{"kind": n.kind, "period": n.period, "source": n.source, "ts": n.ts, "session": n.session,
                          "subagent": n.subagent, "window": n.window, "status": n.status,
                          "mention": sorted(n.mention), "mention_first": sorted(n.mention_first),

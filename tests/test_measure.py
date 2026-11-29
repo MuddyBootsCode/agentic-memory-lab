@@ -265,32 +265,41 @@ class TestRecompute:
         assert [(n.session, n.listed, n.ts) for n in pick(run(db, projects), kind="same_file")] == [
             ("s3", ["s1"], T + 10 * MIN)]
 
-    def test_the_roster_recompute_lists_the_sessions_the_hooks_listed_and_judges_them_all(
-            self, db, alpha, beta, projects):
-        start(db, "far", beta, T - MIN)
-        for n in range(7):
-            start(db, f"q{n}", alpha, T + n)
-        start(db, "new", alpha, T + 7 * MIN)
-        for n in range(6):
-            start(db, f"b{n}", beta, T + 8 * MIN + n)
-        start(db, "new2", alpha, T + 9 * MIN)
-        logged = {(sid, ts): json.loads(records) for sid, ts, records, _k, _d in logged_rows(db, "session_start")}
-        assert len(logged) > 10
+    def test_an_old_roster_row_is_judged_again_and_shows_five_of_what_it_keeps(self, db, alpha, beta, projects):
+        """The old row names the candidates. A quiet session in the same worktree
+        is dropped, one in another worktree is kept, and of six kept five are shown."""
+        for k in range(6):
+            (beta / f"k{k}.txt").write_text("k\n")
+        start(db, "quiet", alpha, T)
+        start(db, "far", beta, T + 5 * MIN)
+        start(db, "s2", alpha, T + 13 * MIN)
+        for k in range(6):
+            start(db, f"k{k}", beta, T + 20 * MIN + k)
+            edit(db, f"k{k}", beta, T + 20 * MIN + k + 0.5, beta / f"k{k}.txt", f"e{k}")
+        start(db, "s3", alpha, T + 27 * MIN)
         forget(db)
-        got = {(n.session, n.ts): [rid(db, o) for o in n.listed[:5]] for n in pick(run(db, projects), kind="roster")}
-        assert got == logged
-        assert got[("new", T + 7 * MIN)] == [rid(db, "far")]
-
-    def test_a_session_start_with_no_repo_gives_no_roster(self, db, alpha, projects, tmp_path):
-        desk = tmp_path / "desk"
-        desk.mkdir()
-        start(db, "s1", alpha, T)
-        start(db, "lead", desk, T + MIN)
-        start(db, "s2", alpha.parent / "beta", T + 2 * MIN)
-        forget(db)
+        old_row(db, T + 13 * MIN, "s2", "session_start", [rid(db, "quiet"), rid(db, "far")],
+                {"repo": "proj", "source": "startup"})
+        old_row(db, T + 27 * MIN, "s3", "session_start", [rid(db, f"k{k}") for k in range(6)],
+                {"repo": "proj", "source": "startup"})
         res = run(db, projects)
-        assert pick(res, kind="roster", session="lead") == []
-        assert [n.listed for n in pick(res, kind="roster", session="s2")] == [["s1"]]
+        assert [n.listed for n in pick(res, kind="roster", session="s2")] == [["far"]]
+        (n,) = pick(res, kind="roster", session="s3")
+        assert n.listed == [f"k{k}" for k in (5, 4, 3, 2, 1, 0)]
+        assert n.names["file"] == {f"k{k}.txt" for k in (5, 4, 3, 2, 1)}
+
+    def test_an_old_roster_row_with_only_a_quiet_or_ended_candidate_gives_nothing(self, db, alpha, beta, projects):
+        start(db, "quiet", alpha, T)
+        start(db, "gone", beta, T + MIN)
+        end(db, "gone", beta, T + 2 * MIN)
+        start(db, "s2", alpha, T + 13 * MIN)
+        start(db, "s3", alpha, T + 14 * MIN)
+        start(db, "s4", beta, T + 15 * MIN)
+        forget(db)
+        old_row(db, T + 13 * MIN, "s2", "session_start", [rid(db, "quiet")], {"repo": "proj", "source": "startup"})
+        old_row(db, T + 14 * MIN, "s3", "session_start", [rid(db, "gone")], {"repo": "proj", "source": "startup"})
+        old_row(db, T + 15 * MIN, "s4", "session_start", [rid(db, "s3")], {"repo": "proj", "source": "startup"})
+        assert [(n.session, n.listed) for n in pick(run(db, projects), kind="roster")] == [("s4", ["s3"])]
 
     def test_an_old_holders_row_is_judged_again(self, db, alpha, beta, projects):
         """The prompt is not stored, so the old row's holders are judged under D24."""
@@ -307,22 +316,32 @@ class TestRecompute:
         start(db, "s1", alpha, T)
         edit(db, "s1", alpha, T + MIN, alpha / "src" / "app.py", "t1")
         start(db, "s2", beta, T + 4 * MIN)
-        ((_sid, _ts, _r, _k, detail),) = logged_rows(db, "session_start")
+        ((_sid, ts, records, _k, detail),) = logged_rows(db, "session_start")
         (shown,) = json.loads(detail)["sessions"]
         expected = {"worktree": {shown["worktree"]}, "branch": {shown["branch"]}, "ticket": set(shown["tickets"]),
                     "file": set(shown["files"])}
         forget(db)
+        old_row(db, ts, "s2", "session_start", json.loads(records), {"repo": "proj", "source": "startup"})
         (n,) = pick(run(db, projects), kind="roster", session="s2")
-        assert n.names == expected == NAMES_ALPHA
+        assert n.source == "recomputed" and n.names == expected == NAMES_ALPHA
 
     def test_the_recompute_check_counts_logged_recomputed_and_both(self, db, alpha, beta, projects):
+        """Same file by triple. Roster one-sided: of each as-built row's listed
+        sessions, how many also count. A session that went back to a checkout it
+        had left is placed by the link it added last, so the recompute does not
+        count it."""
         edit(db, "s1", alpha, T, alpha / "src" / "app.py", "t1")
         read(db, "s2", beta, T + 2 * MIN, beta / "src" / "app.py", "t2")
         read(db, "s3", beta, T + 3 * MIN, beta / "src" / "app.py", "t3")
         start(db, "s4", beta, T + 4 * MIN)
-        assert run(db, projects).check == {"same_file": (2, 2, 2), "roster": (1, 1, 1)}
+        for n, cwd in enumerate((alpha, beta, alpha)):
+            tool(db, "mover", cwd, T + (5 + n) * MIN, "Bash", {"command": "ls"}, f"m{n}")
+        start(db, "r", beta, T + 15 * MIN)
+        assert [json.loads(rec) for sid, _t, rec, _k, _d in logged_rows(db, "session_start") if sid == "r"] == [
+            [rid(db, "mover"), rid(db, "s1")]]
+        assert run(db, projects).check == {"same_file": (2, 2, 2), "roster": (4, 5)}
         write(db, "DELETE FROM event WHERE kind = 'would_deliver' AND session_id = 's3'")
-        assert run(db, projects).check == {"same_file": (1, 2, 1), "roster": (1, 1, 1)}
+        assert run(db, projects).check == {"same_file": (1, 2, 1), "roster": (4, 5)}
 
     def test_a_logged_same_file_row_whose_triple_the_recompute_produced_is_dropped(self, db, alpha, beta, projects):
         edit(db, "s1", alpha, T, alpha / "src" / "app.py", "t1")
