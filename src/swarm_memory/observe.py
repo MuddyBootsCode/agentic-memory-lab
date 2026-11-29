@@ -38,15 +38,15 @@ latest file activity or failure in the last 60 minutes was. With neither it
 has no known worktree, so it counts only while seen in the last 5 minutes. The
 same rule places the session a roster or a ticket lookup is for. For a file,
 the worktree the file was found in is compared with the one the other
-session's edit was made in. Each row's detail
-lists at most five sessions, then a count of the rest, and shows of each (D25)
-the folder of the worktree it is working in, minutes since it was last seen,
-and up to three files it edited in this repo in the last 60 minutes. Its
-tickets, and the branch recorded with its location, are shown only when it
-has worked in this repo and no other, and the branch only when the worktree
-shown is that location. A session in another repo is named only for a ticket
-the text names, and shows only that ticket, plus its repo and branch when it
-has worked in one repo.
+session's edit was made in. Each row's detail lists at most five sessions,
+then a count of the rest, with every session in the window judged first, and
+shows of each (D25) the folder of the worktree it is working in, minutes
+since it was last seen, and up to three files it edited in this repo in the
+last 60 minutes. Its tickets, and the branch recorded with its location, are
+shown only when it has worked in this repo and no other, and the branch only
+when the worktree shown is that location. A session in another repo is named
+only for a ticket the text names, and shows only that ticket, plus its repo
+and branch when it has worked in one repo.
 
 * ``session_start``: other agents seen in the last 60 minutes that run in this
   repo or touched its files. Logged again after resume and compaction, when
@@ -79,7 +79,6 @@ import time
 from swarm_memory import rules, store
 
 WINDOW_S = 60 * 60
-ROSTER_LIMIT = 20
 ACTIVE_S = 5 * 60  # D24: a session in the same worktree counts while it was seen this recently
 SHOWN_LIMIT = 5  # D25: sessions one notice lists
 FILES_SHOWN = 3  # D25: edited files shown per listed session
@@ -336,13 +335,15 @@ def _on_session_start(con, call: Call, session, ts: float) -> dict:
     if loc is None:
         return detail
     mine = _caller_worktree(con, call, rid, loc, ts)
+    # Every session in the window is judged before five are shown, so quiet
+    # sessions in this checkout cannot crowd out one elsewhere or the count.
     rows = con.execute(
         "SELECT r.id, r.session_id, r.ts_end, r.status, r.info FROM record r WHERE r.kind = 'session'"
         " AND r.ts_end >= ? AND r.session_id != ? AND r.status != 'ended'"
         " AND EXISTS (SELECT 1 FROM link l WHERE l.record_id = r.id AND l.type IN ('repo', 'touched_repo')"
         " AND l.key = ?)"
-        " ORDER BY r.ts_end DESC LIMIT ?",
-        (ts - WINDOW_S, call.sid, loc[0], ROSTER_LIMIT)).fetchall()
+        " ORDER BY r.ts_end DESC",
+        (ts - WINDOW_S, call.sid, loc[0])).fetchall()
     others = [(orid, osid) for orid, osid, seen, status, oinfo in rows
               if _counts_as_other(mine, _worktree_now(con, osid, orid, json.loads(oinfo) if oinfo else {},
                                                       ts - WINDOW_S), seen, status, ts)]

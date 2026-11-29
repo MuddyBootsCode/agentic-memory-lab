@@ -390,6 +390,18 @@ class TestWouldDeliver:
         assert records == [session_record(db, f"s{n}")[0] for n in (6, 5, 4, 3, 2)]
         assert len(detail["sessions"]) == 5 and detail["more"] == 2
 
+    def test_quiet_sessions_in_this_checkout_do_not_crowd_out_one_in_another(self, db, repo):
+        """Codex run 3: the roster took 20 candidates before the other-agent test,
+        so 21 quiet sessions here hid one session in another worktree."""
+        a = wt(repo, "a")
+        start(db, "elsewhere", wt(repo, "b"), T - MIN)
+        for n in range(21):
+            start(db, f"s{n}", a, T + n)
+        start(db, "new", a, T + 7 * MIN)
+        assert [d[3] for d in delivered(db, "session_start") if d[0] == "new"] == [
+            {"source": "startup", "repo": "proj", "sessions": [
+                {"worktree": "b", "seen_min": 8, "branch": "agent/abc-102-b", "tickets": ["ABC-102"]}]}]
+
     def test_a_listed_session_shows_its_worktree_branch_ticket_and_last_three_edited_files(self, db, repo):
         a = wt(repo, "a")
         (a / "notes.md").write_text("n\n")
