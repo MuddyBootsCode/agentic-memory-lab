@@ -26,10 +26,32 @@ Kinds and sources
   session: a logged row whose triple the recompute produced is dropped.
 * Rows at or after a kind's switch-on time that were not delivered belong to
   neither period.
+
+Recompute
+
+The store keeps a session's current state only, so past state is rebuilt from
+``observed`` events and from link times (a link's time is when it was first
+added). ``seen_at`` is a session's latest ``observed`` event at or before T,
+``ended_at`` whether the latest of its SessionStart and SessionEnd events is a
+SessionEnd, and ``worktree_at`` the worktree of its latest edit of a non-brief
+file in the 60 minutes up to T, else its latest ``worktree`` link added by T,
+else its latest non-brief activity or failure in those 60 minutes. Another
+agent is judged by ``observe._counts_as_other``, one rule and not a copy.
+
+* Same file: walking the activity records in time order, the first touch at
+  which another session's latest edit of the file in the 60 minutes before
+  counts gives one notice per receiving session, file and other session.
+* Roster: each SessionStart of a session with a repo link lists the other
+  sessions seen in the last 60 minutes, not ended, linked to that repo by T and
+  counting as another agent, most recently seen first. It shows five.
+* Holders: the prompt is not stored, so each old-shape first-prompt or brief
+  row is judged again, record by record. ``worktree_at`` of the receiving
+  session stands in for the worktree the named file was found in.
 """
 
 from __future__ import annotations
 
+import bisect
 import collections
 import json
 import os
@@ -42,11 +64,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(ROOT, "src"))
 
-from swarm_memory import rules  # noqa: E402
+from swarm_memory import observe  # noqa: E402
+from swarm_memory.observe import BRIEF_FILES, FILES_SHOWN, SHOWN_LIMIT, WINDOW_S  # noqa: E402
 
 KINDS = ("roster", "holders", "same_file")
 MOMENT_KIND = {"session_start": "roster", "first_prompt": "holders", "brief_file": "holders", "same_file": "same_file"}
 NAME_KINDS = ("worktree", "branch", "ticket", "file")
+NEVER = float("inf")
 
 
 def _names() -> dict:
@@ -57,6 +81,14 @@ def _add(names: dict, kind: str, values) -> None:
     for v in values if isinstance(values, (list, tuple, set)) else [values]:
         if isinstance(v, str) and v:
             names[kind].add(v)
+
+
+def _rel(file_key: str) -> str:
+    return file_key.split("::", 1)[-1]
+
+
+def _is_brief(file_key) -> bool:
+    return bool(file_key) and os.path.basename(_rel(file_key)) in BRIEF_FILES
 
 
 class Notice:
@@ -77,8 +109,8 @@ class Notice:
 
 
 class Result:
-    def __init__(self, notices, rules_live, switch_on):
-        self.notices, self.rules_live, self.switch_on = notices, rules_live, switch_on
+    def __init__(self, notices, rules_live, switch_on, check):
+        self.notices, self.rules_live, self.switch_on, self.check = notices, rules_live, switch_on, check
 
 
 # ---------------------------------------------------------------- the store, read from a copy
@@ -92,6 +124,9 @@ def snapshot(db: str) -> tuple[sqlite3.Connection, str]:
         if os.path.exists(db + suffix):
             shutil.copyfile(db + suffix, copy + suffix)
     return sqlite3.connect(copy), folder
+
+
+Act = collections.namedtuple("Act", "ts id sid agent kind action worktree file brief")
 
 
 class Store:
@@ -110,6 +145,29 @@ class Store:
         self.links = collections.defaultdict(list)  # record id -> [(type, key, ts)]
         for record_id, typ, key, ts in rows("SELECT record_id, type, key, ts FROM link"):
             self.links[record_id].append((typ, key, ts))
+        self.sessions = {r[4]: r[0] for r in self.records.values() if r[1] == "session"}
+        self.observed = collections.defaultdict(list)  # session -> times of the hook calls that saw it
+        self.bounds = collections.defaultdict(list)  # session -> [(time, ended)] of SessionStart and SessionEnd
+        self.starts = []  # (time, session, agent) of each SessionStart
+        for _eid, ts, kind, hook, sid, agent, _m, _r, _k, detail in self.events:
+            if kind != "observed" or not sid or detail.get("duplicate"):
+                continue
+            self.observed[sid].append(ts)
+            if hook == "SessionStart":
+                self.bounds[sid].append((ts, False))
+                self.starts.append((ts, sid, agent))
+            elif hook == "SessionEnd":
+                self.bounds[sid].append((ts, True))
+        self.acts = sorted(
+            Act(r[2], r[0], r[4], r[5], r[1], r[6], self.link(r[0], "worktree"), self.link(r[0], "file"),
+                _is_brief(self.link(r[0], "file")))
+            for r in self.records.values() if r[1] in ("activity", "failure"))
+        self.by_session = collections.defaultdict(list)
+        self.edits_by_file = collections.defaultdict(list)
+        for a in self.acts:
+            self.by_session[a.sid].append(a)
+            if a.kind == "activity" and a.action == "edit" and a.file:
+                self.edits_by_file[a.file].append(a)
 
     def session_of(self, record_id) -> str | None:
         r = self.records.get(record_id)
@@ -118,6 +176,49 @@ class Store:
     def link(self, record_id, typ) -> str | None:
         found = [key for t, key, _ts in self.links.get(record_id, ()) if t == typ]
         return found[0] if found else None
+
+    def info(self, sid) -> dict:
+        r = self.records.get(self.sessions.get(sid))
+        return json.loads(r[8]) if r and r[8] else {}
+
+    def session_links(self, sid, typ, by=NEVER) -> list:
+        """``(time, key)`` of a session record's links of one type added by ``by``, oldest first."""
+        return sorted((ts, key) for t, key, ts in self.links.get(self.sessions.get(sid), ()) if t == typ and ts <= by)
+
+    # -- past state
+
+    def seen_at(self, sid, ts) -> float | None:
+        times = self.observed.get(sid, [])
+        n = bisect.bisect_right(times, ts)
+        return times[n - 1] if n else None
+
+    def ended_at(self, sid, ts) -> bool:
+        marks = [ended for t, ended in self.bounds.get(sid, []) if t <= ts]
+        return bool(marks) and marks[-1]
+
+    def status_at(self, sid, ts) -> str:
+        return "ended" if self.ended_at(sid, ts) else "active"
+
+    def _recent(self, sid, ts):
+        return [a for a in self.by_session.get(sid, []) if ts - WINDOW_S <= a.ts <= ts and not a.brief]
+
+    def worktree_at(self, sid, ts) -> str | None:
+        recent = self._recent(sid, ts)
+        edits = [a for a in recent if a.kind == "activity" and a.action == "edit" and a.worktree]
+        if edits:
+            return edits[-1].worktree
+        linked = self.session_links(sid, "worktree", ts)
+        if linked:
+            return linked[-1][1]
+        placed = [a for a in recent if a.worktree]
+        return placed[-1].worktree if placed else None
+
+    def repo_at(self, sid, ts) -> str | None:
+        linked = self.session_links(sid, "repo", ts)
+        return linked[-1][1] if linked else None
+
+    def linked_to(self, sid, repo, ts) -> bool:
+        return any(key == repo for typ in ("repo", "touched_repo") for _t, key in self.session_links(sid, typ, ts))
 
 
 # ---------------------------------------------------------------- notices from the rows
@@ -160,12 +261,13 @@ def _from_row(st: Store, kind, period, source, ts, sid, agent, moment, records, 
     if moment == "same_file" and records:
         file, other_worktree = st.link(records[0], "file"), st.link(records[0], "worktree")
     asked = set(detail.get("tickets") or []) | set(detail.get("files") or []) if kind == "holders" else ()
+    repo = file.rsplit("::", 1)[0] if file else st.repo_at(sid, ts)
     return Notice(kind, period, source, ts, sid, agent is not None, listed, _detail_names(moment, detail),
-                  repo=file.rsplit("::", 1)[0] if file else None, asked=asked, file=file, other_worktree=other_worktree)
+                  repo=repo, asked=asked, file=file, other_worktree=other_worktree)
 
 
-def from_rows(st: Store, recomputed_triples=frozenset()) -> tuple[list, float | None, dict]:
-    """The after and before-logged notices, the rules-live time and each kind's switch-on time."""
+def from_rows(st: Store, recomputed_triples=frozenset()) -> tuple[list, dict]:
+    """The after and before-logged notices, and each kind's switch-on time."""
     would = [e for e in st.events if e[2] == "would_deliver"]
     delivered = [e for e in st.events if e[2] == "delivered"]
     switch_on = {k: None for k in KINDS}
@@ -173,8 +275,6 @@ def from_rows(st: Store, recomputed_triples=frozenset()) -> tuple[list, float | 
         kind = MOMENT_KIND.get(moment)
         if kind and switch_on[kind] is None:
             switch_on[kind] = ts
-    built = [e for e in would if _as_built(e[6], e[9])]
-    rules_live = min((e[1] for e in built), default=None)
     by_dedupe = {e[8]: e for e in would if e[8]}
     by_call = {(e[4], e[6], e[1]): e for e in would}
     out = []
@@ -186,15 +286,151 @@ def from_rows(st: Store, recomputed_triples=frozenset()) -> tuple[list, float | 
         row = row or by_call.get((sid, moment, ts))
         detail = row[9] if row else {}
         out.append(_from_row(st, kind, "after", "delivered", ts, sid, agent, moment, records, detail))
-    for _eid, ts, _k, _h, sid, agent, moment, records, dedupe, detail in built:
+    for _eid, ts, _k, _h, sid, agent, moment, records, dedupe, detail in as_built_rows(st):
         kind = MOMENT_KIND[moment]
         if switch_on[kind] is not None and ts >= switch_on[kind]:
             continue
         if kind == "same_file" and _triple(dedupe) in recomputed_triples:
             continue
         out.append(_from_row(st, kind, "before", "logged", ts, sid, agent, moment, records, detail))
-    return out, rules_live, switch_on
+    return out, switch_on
 
+
+def as_built_rows(st: Store) -> list:
+    return [e for e in st.events if e[2] == "would_deliver" and _as_built(e[6], e[9])]
+
+
+# ---------------------------------------------------------------- the recompute
+
+def shown(st: Store, other, repo_key, ts, matched=None, file_rel=None) -> dict:
+    """The names a notice shows about another session, following ``observe._shown``."""
+    names = _names()
+    where = st.worktree_at(other, ts)
+    if where:
+        names["worktree"].add(os.path.basename(where))
+    repos = {key for _t, key in st.session_links(other, "repo", ts)}
+    if repo_key and repos == {repo_key}:
+        _add(names, "branch", st.info(other).get("branch"))
+        prefix = repo_key + "::"
+        tickets = [key[len(prefix):] for _t, key in st.session_links(other, "ticket_in", ts) if key.startswith(prefix)]
+        _add(names, "ticket", tickets or [key for _t, key in st.session_links(other, "ticket", ts)])
+    if matched is not None:
+        names["ticket"] = set(matched)
+    if file_rel is not None:
+        names["file"] = {file_rel}
+    elif repo_key:
+        files = []
+        for a in reversed(st._recent(other, ts)):
+            if a.kind == "activity" and a.action == "edit" and a.file and a.file.startswith(repo_key + "::"):
+                if _rel(a.file) not in files:
+                    files.append(_rel(a.file))
+        names["file"] = set(files[:FILES_SHOWN])
+    return names
+
+
+def _union(parts) -> dict:
+    names = _names()
+    for part in parts:
+        for kind in NAME_KINDS:
+            names[kind] |= part[kind]
+    return names
+
+
+def recompute_same_file(st: Store, lo: float, hi: float) -> list:
+    out, done = [], set()
+    for a in st.acts:
+        if not (lo <= a.ts < hi) or a.kind != "activity" or not a.file or a.brief:
+            continue
+        latest = {}
+        for e in st.edits_by_file[a.file]:
+            if (e.ts, e.id) >= (a.ts, a.id):
+                break
+            if e.ts >= a.ts - WINDOW_S and e.sid != a.sid:
+                latest[e.sid] = e
+        for other, e in latest.items():
+            if (a.sid, a.file, other) in done:
+                continue
+            if observe._counts_as_other(a.worktree, e.worktree, st.seen_at(other, a.ts), st.status_at(other, a.ts),
+                                        a.ts):
+                done.add((a.sid, a.file, other))
+                repo = a.file.rsplit("::", 1)[0]
+                out.append(Notice("same_file", "before", "recomputed", a.ts, a.sid, a.agent is not None, [other],
+                                  shown(st, other, repo, a.ts, file_rel=_rel(a.file)), repo=repo, file=a.file,
+                                  other_worktree=e.worktree))
+    return out
+
+
+def _active(st: Store, sid, ts) -> float | None:
+    """When the session was seen, if that was in the last 60 minutes and it has not ended."""
+    seen = st.seen_at(sid, ts)
+    return seen if seen is not None and seen >= ts - WINDOW_S and not st.ended_at(sid, ts) else None
+
+
+def recompute_roster(st: Store, lo: float, hi: float) -> list:
+    out = []
+    for ts, sid, agent in st.starts:
+        if not (lo <= ts < hi):
+            continue
+        repo = st.repo_at(sid, ts)
+        if not repo:
+            continue
+        mine = st.worktree_at(sid, ts)
+        found = []
+        for other in st.sessions:
+            seen = _active(st, other, ts) if other != sid else None
+            if seen is None or not st.linked_to(other, repo, ts):
+                continue
+            if observe._counts_as_other(mine, st.worktree_at(other, ts), seen, "active", ts):
+                found.append((-seen, other))
+        listed = [other for _s, other in sorted(found)]
+        if listed:
+            names = _union(shown(st, o, repo, ts) for o in listed[:SHOWN_LIMIT])
+            out.append(Notice("roster", "before", "recomputed", ts, sid, agent is not None, listed, names, repo=repo))
+    return out
+
+
+def recompute_holders(st: Store, hi: float) -> list:
+    out = []
+    for _eid, ts, kind, _h, sid, agent, moment, records, _k, detail in st.events:
+        if kind != "would_deliver" or MOMENT_KIND.get(moment) != "holders" or _as_built(moment, detail) or ts >= hi:
+            continue
+        asked_tickets = set(detail.get("tickets") or [])
+        mine, kept = st.worktree_at(sid, ts), {}
+        for record_id in records:
+            r = st.records.get(record_id)
+            other = r[4] if r else None
+            seen = _active(st, other, ts) if other and other != sid else None
+            if seen is None:
+                continue
+            if r[1] == "session":
+                theirs = st.worktree_at(other, ts)
+                matched = {key for _t, key in st.session_links(other, "ticket", ts)} & asked_tickets
+            else:
+                theirs, matched = st.link(record_id, "worktree"), set()
+            if observe._counts_as_other(mine, theirs, seen, "active", ts):
+                kept.setdefault(other, set()).update(matched)
+        if kept:
+            repo = st.repo_at(sid, ts)
+            names = _union(shown(st, o, repo, ts, matched=m) for o, m in list(kept.items())[:SHOWN_LIMIT])
+            asked = asked_tickets | set(detail.get("files") or [])
+            out.append(Notice("holders", "before", "recomputed", ts, sid, agent is not None, list(kept), names,
+                              repo=repo, asked=asked))
+    return out
+
+
+def recompute_check(st: Store, rules_live) -> dict:
+    """The recompute run from the rules-live time, against the as-built rows of that time."""
+    if rules_live is None:
+        return {"same_file": (0, 0, 0), "roster": (0, 0, 0)}
+    built = [e for e in as_built_rows(st) if e[1] >= rules_live]
+    logged = {"same_file": {_triple(e[8]) for e in built if e[6] == "same_file"},
+              "roster": {(e[4], e[1]) for e in built if e[6] == "session_start"}}
+    again = {"same_file": {(n.session, n.file, n.listed[0]) for n in recompute_same_file(st, rules_live, NEVER)},
+             "roster": {(n.session, n.ts) for n in recompute_roster(st, rules_live, NEVER)}}
+    return {k: (len(logged[k]), len(again[k]), len(logged[k] & again[k])) for k in ("same_file", "roster")}
+
+
+# ---------------------------------------------------------------- the measurement
 
 def measure(db: str, projects: str, now: float) -> Result:
     con, folder = snapshot(db)
@@ -203,9 +439,15 @@ def measure(db: str, projects: str, now: float) -> Result:
     finally:
         con.close()
         shutil.rmtree(folder, ignore_errors=True)
-    notices, rules_live, switch_on = from_rows(st)
+    built = as_built_rows(st)
+    rules_live = min((e[1] for e in built), default=None)
+    hi = rules_live if rules_live is not None else NEVER
+    recomputed = recompute_same_file(st, -NEVER, hi) + recompute_roster(st, -NEVER, hi) + recompute_holders(st, hi)
+    triples = {(n.session, n.file, n.listed[0]) for n in recomputed if n.kind == "same_file"}
+    notices, switch_on = from_rows(st, triples)
+    notices += recomputed
     notices.sort(key=lambda n: (n.ts, KINDS.index(n.kind), n.session))
-    return Result(notices, rules_live, switch_on)
+    return Result(notices, rules_live, switch_on, recompute_check(st, rules_live))
 
 
 if __name__ == "__main__":  # pragma: no cover - the command line comes with Task 5
