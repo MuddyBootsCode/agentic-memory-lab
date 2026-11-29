@@ -73,9 +73,11 @@ agent is judged by ``observe._counts_as_other``, one rule and not a copy.
   follows ``observe._shown``: the folder of ``worktree_at``, the minutes since
   it was seen, the branch and tickets when its repo links are exactly this repo
   (the ``ticket_in`` tickets for this repo, else its ``ticket`` links, whatever
-  matched), otherwise for a holder the tickets that matched, sorted, and up to
-  three non-brief files it edited in this repo in the last 60 minutes, most
-  recent first. A roster adds ``more``, holders add ``more`` and the row's
+  matched), otherwise for a holder the tickets that matched, sorted, with the
+  name of its one repo and its branch when it has worked in exactly one repo
+  by T, and up to three non-brief files it edited in this repo in the last 60
+  minutes, most recent first. The branch is ``info.branch``, the one it
+  started on. A roster adds ``more``, holders add ``more`` and the row's
   tickets and files, and a same-file notice is ``file``, ``age_s`` and
   ``other``.
 * A notice's names are what its text shows: ``notice.displayed`` of its
@@ -468,8 +470,12 @@ def shown(st: Store, other, repo_key, ts, matched=None) -> dict:
         tickets = [key[len(prefix):] for _t, key in st.session_links(other, "ticket_in", ts) if key.startswith(prefix)]
         out["tickets"] = sorted(tickets or [key for _t, key in st.session_links(other, "ticket", ts)])
     elif matched:
-        # As in observe._shown: only a holder elsewhere shows just the tickets that matched.
+        # As in observe._shown: a holder elsewhere shows just the tickets that matched,
+        # and, when it has worked in exactly one repo, that repo and its branch.
         out["tickets"] = sorted(matched)
+        if len(repos) == 1:
+            out["repo"] = rules.repo_name(next(iter(repos)))
+            out["branch"] = st.info(other).get("branch")
     if repo_key:
         files = []
         for a in reversed(st._recent(other, ts)):

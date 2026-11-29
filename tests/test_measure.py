@@ -328,20 +328,30 @@ class TestRecompute:
         got = [(n.session, n.listed, n.asked, n.names["ticket"]) for n in pick(run(db, projects), kind="holders")]
         assert got == [("s3", ["s1"], {"ABC-101"}, {"ABC-101"})]
 
-    def test_a_file_holder_in_this_repo_shows_its_tickets_as_the_hook_does(self, db, alpha, beta, projects):
-        """MUD-872 Codex run 4: the prompt names only a file s1 edited in
-        another worktree of this repo. observe._shown shows s1's tickets for
-        this repo whatever matched, so the rebuilt notice renders the hook's
-        text, ticket included, and naming that ticket is a mention."""
+    def test_a_rebuilt_holder_shows_what_observe_shown_shows(self, db, alpha, beta, projects, tmp_path):
+        """MUD-872 Codex run 4: the prompt names a ticket s3 holds in a second
+        repo and a file s1 edited in another worktree of this repo.
+        observe._shown shows s1's tickets for this repo whatever matched, and
+        for s3 the ticket that matched with s3's one repo and its branch. The
+        rebuilt notice renders the hook's text, and naming s1's ticket is a
+        mention."""
+        other = tmp_path / "other"
+        git("init", "-q", "-b", "agent/abc-105-elsewhere", str(other))
+        (other / "x.py").write_text("x = 1\n")
+        git("-C", str(other), "add", ".")
+        git("-C", str(other), "commit", "-q", "-m", "init")
+        start(db, "s3", other, T)
         start(db, "s1", alpha, T)
         edit(db, "s1", alpha, T + MIN, alpha / "src" / "app.py", "t1")
-        prompt(db, "s2", beta, T + 2 * MIN, "Look at src/app.py")
+        prompt(db, "s2", beta, T + 2 * MIN, "Look at src/app.py for ABC-105")
         ((_sid, ts, records, _k, detail),) = logged_rows(db, "first_prompt")
         as_built = json.loads(detail)
         text = notice.lines("first_prompt", as_built)
-        assert as_built["tickets"] == [] and "ticket ABC-101" in text[1]
+        assert "- repo other, worktree other, branch agent/abc-105-elsewhere, ticket ABC-105, seen" in "\n".join(text)
+        assert "ticket ABC-101" in "\n".join(text)
         forget(db)
-        old_row(db, ts, "s2", "first_prompt", json.loads(records), {"tickets": [], "files": as_built["files"]})
+        old_row(db, ts, "s2", "first_prompt", json.loads(records),
+                {"tickets": as_built["tickets"], "files": as_built["files"]})
         transcript(projects, "s2", agent("s2", ts + 5, said("ABC-101 is open")))
         (n,) = pick(run(db, projects), kind="holders")
         assert n.source == "recomputed" and notice.lines("first_prompt", n.detail) == text
