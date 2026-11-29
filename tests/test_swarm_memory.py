@@ -509,7 +509,7 @@ class TestWouldDeliver:
         edit(db, "s2", b, T + 2 * MIN, b / "src" / "app.py", "t2")
         edit(db, "s2", b, T + 3 * MIN, b / "src" / "app.py", "t3")
         edit(db, "s3", repo, T + 4 * MIN, repo / "src" / "app.py", "t4")
-        rows = delivered(db, "same_file_edit")
+        rows = delivered(db, "same_file")
         assert [(s, d["file"]) for s, _, _, d in rows] == [("s2", "src/app.py"), ("s3", "src/app.py"),
                                                           ("s3", "src/app.py")]
         first = q(db, "SELECT id FROM record WHERE tool_use_id = 't1'")[0][0]
@@ -525,19 +525,61 @@ class TestWouldDeliver:
             assert rules.file_location(str(a / name))[2:] == (os.path.realpath(a), "src/app.py"), name
         edit(db, "s1", a, T, a / "alias.py", "t1")
         edit(db, "s2", b, T + MIN, b / "src" / "app.py", "t2")
-        assert [(s, d["file"]) for s, _, _, d in delivered(db, "same_file_edit")] == [("s2", "src/app.py")]
+        assert [(s, d["file"]) for s, _, _, d in delivered(db, "same_file")] == [("s2", "src/app.py")]
         outside = repo.parent / "elsewhere.py"
         outside.write_text("y = 2\n")
         os.symlink(str(outside), a / "out.py")
         assert rules.file_location(str(a / "out.py")) is None
 
-    def test_an_old_edit_a_read_or_a_shell_command_is_not_a_same_file_edit(self, db, repo):
+    def test_an_old_edit_or_another_sessions_read_or_shell_command_gives_no_same_file_notice(self, db, repo):
         a, b = wt(repo, "a"), wt(repo, "b")
         edit(db, "s1", a, T, a / "src" / "app.py", "t1")
         tool_ok(db, "s1", a, T + 62 * MIN, "Read", {"file_path": str(a / "src" / "app.py")}, "t2")
         tool_ok(db, "s1", a, T + 62 * MIN, "Bash", {"command": "cat src/app.py"}, "t3")
         edit(db, "s2", b, T + 63 * MIN, b / "src" / "app.py", "t4")
-        assert delivered(db, "same_file_edit") == []
+        assert delivered(db, "same_file") == []
+
+    def test_the_same_file_notice_comes_at_the_first_read_and_not_again_at_the_edit(self, db, repo):
+        """D23: an agent reads a file before it edits it, so the notice is
+        logged at the first read or edit, whichever comes first."""
+        a, b = wt(repo, "a"), wt(repo, "b")
+        edit(db, "s1", a, T, a / "src" / "app.py", "t1")
+        tool_ok(db, "s2", b, T + 2 * MIN, "Read", {"file_path": str(b / "src" / "app.py")}, "t2")
+        edit(db, "s2", b, T + 3 * MIN, b / "src" / "app.py", "t3")
+        (sid, _, records, detail), = delivered(db, "same_file")
+        first = q(db, "SELECT id FROM record WHERE tool_use_id = 't1'")[0][0]
+        assert sid == "s2" and records == [first]
+        assert (detail["file"], detail["at"], detail["age_s"]) == ("src/app.py", "read", 120)
+
+    def test_a_finished_session_in_the_same_checkout_gives_no_same_file_notice(self, db, repo):
+        """D24, from the live log: six of nine notices were a follow-on session
+        editing what a quiet session had edited in the same checkout."""
+        a = wt(repo, "a")
+        edit(db, "s1", a, T, a / "src" / "app.py", "t1")
+        tool_ok(db, "s2", a, T + 13 * MIN, "Read", {"file_path": str(a / "src" / "app.py")}, "t2")
+        edit(db, "s2", a, T + 14 * MIN, a / "src" / "app.py", "t3")
+        assert delivered(db, "same_file") == []
+
+    def test_an_ended_session_in_the_same_checkout_gives_no_same_file_notice(self, db, repo):
+        a = wt(repo, "a")
+        edit(db, "s1", a, T, a / "src" / "app.py", "t1")
+        fire(db, "SessionEnd", "s1", a, T + MIN, reason="other")
+        edit(db, "s2", a, T + 2 * MIN, a / "src" / "app.py", "t2")
+        assert delivered(db, "same_file") == []
+
+    def test_two_sessions_at_work_in_one_checkout_get_the_same_file_notice(self, db, repo):
+        a = wt(repo, "a")
+        edit(db, "s1", a, T, a / "src" / "app.py", "t1")
+        edit(db, "s2", a, T + 4 * MIN, a / "src" / "app.py", "t2")
+        assert [(d[0], d[3]["at"]) for d in delivered(db, "same_file")] == [("s2", "edit")]
+
+    def test_an_edit_in_another_worktree_counts_after_that_session_went_quiet(self, db, repo):
+        a, b = wt(repo, "a"), wt(repo, "b")
+        edit(db, "s1", a, T, a / "src" / "app.py", "t1")
+        tool_ok(db, "s2", b, T + 30 * MIN, "Read", {"file_path": str(b / "src" / "app.py")}, "t2")
+        (_, _, _, detail), = delivered(db, "same_file")
+        assert detail["other"] == {"worktree": "a", "seen_min": 30, "branch": "agent/abc-101-a",
+                                   "tickets": ["ABC-101"], "files": ["src/app.py"]}
 
 
 class TestSafety:

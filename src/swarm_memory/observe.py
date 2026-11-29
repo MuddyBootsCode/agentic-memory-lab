@@ -409,29 +409,39 @@ def _on_tool_success(con, call: Call, session, ts: float) -> dict:
             store.add_links(con, arid, ts, _links(call, desc))
             here = loc[0] if loc else None
             store.add_links(con, rid, ts, [("touched_repo", f[0]) for f in desc["files"] if f[0] != here])
-            if desc["action"] == "edit":
-                _same_file_edit(con, call, desc["files"], ts)
+            _same_file(con, call, desc, ts)
     read = next((os.path.join(wt, rel) for _k, _n, wt, rel in desc["files"]
                  if desc["action"] == "read" and os.path.basename(rel) in BRIEF_FILES), None)
     return {"activity": made, "files": len(desc["files"]), **_brief(con, call, rid, read, ts)}
 
 
-def _same_file_edit(con, call: Call, files, ts: float) -> None:
-    for repo_key, name, _wt, rel in files:
+def _same_file(con, call: Call, desc: dict, ts: float) -> None:
+    """Moment 3 (D23): at a session's first read or edit of a file, another
+    agent's edit of it in the last 60 minutes, once per session, file and other
+    session. Who counts as another agent is D24."""
+    for repo_key, name, mine, rel in desc["files"]:
         fk = rules.file_key(repo_key, rel)
         rows = con.execute(
-            "SELECT r.id, r.session_id, r.ts FROM link l JOIN record r ON r.id = l.record_id"
+            "SELECT r.id, r.session_id, r.ts, (SELECT w.key FROM link w WHERE w.record_id = r.id AND w.type = 'worktree')"
+            " FROM link l JOIN record r ON r.id = l.record_id"
             " WHERE l.type = 'file' AND l.key = ? AND l.ts >= ? AND r.kind = 'activity' AND r.action = 'edit'"
-            " AND r.session_id != ? ORDER BY r.ts DESC",
+            " AND r.session_id != ? ORDER BY r.ts DESC, r.id DESC",
             (fk, ts - WINDOW_S, call.sid)).fetchall()
-        by_other: dict = {}
-        for aid, other, ats in rows:
-            by_other.setdefault(other, []).append((aid, ats))
-        for other, hits in by_other.items():
+        latest: dict = {}
+        for aid, other, ats, theirs in rows:
+            latest.setdefault(other, (aid, ats, theirs))
+        for other, (aid, ats, theirs) in latest.items():
+            key = f"same_file|{call.sid}|{fk}|{other}"
+            if con.execute("SELECT 1 FROM event WHERE dedupe = ?", (key,)).fetchone():
+                continue
+            facts = _session_facts(con, other)
+            seen, status = (facts[1], facts[2]) if facts else (None, None)
+            if not _counts_as_other(mine, theirs, seen, status, ts):
+                continue
             store.log_event(con, "would_deliver", ts, hook=call.hook, session_id=call.sid, agent_id=call.agent_id,
-                            tool=call.tool, moment="same_file_edit", records=[a for a, _ in hits[:3]],
-                            dedupe=f"same_file_edit|{call.sid}|{fk}|{other}",
-                            detail={"repo": name, "file": rel, "age_s": round(ts - hits[0][1])})
+                            tool=call.tool, moment="same_file", records=[aid], dedupe=key,
+                            detail={"repo": name, "file": rel, "age_s": round(ts - ats), "at": desc["action"],
+                                    "other": _shown(con, other, repo_key, ts)})
 
 
 def _on_tool_failure(con, call: Call, session, ts: float) -> dict:
