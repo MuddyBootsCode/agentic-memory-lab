@@ -886,7 +886,9 @@ class SampleNotIgnored(Exception):
 def _git_would_track(path: str) -> bool:
     """Whether ``git check-ignore`` says ``path`` is in a work tree and not
     ignored: exit 1, as for a tracked file too. Exit 0 is ignored, 128 is not in
-    a work tree, and with no git nothing could stage it."""
+    a work tree, and with no git nothing could stage it. git is given the
+    absolute path: run in the folder, a relative one would name another file."""
+    path = os.path.abspath(path)
     try:
         done = subprocess.run(["git", "-C", os.path.dirname(path), "check-ignore", "-q", path],
                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -948,6 +950,7 @@ def parse_args(argv):
 
 def main(argv=None, now=None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
+    args.out = os.path.abspath(args.out)
     now = time.time() if now is None else now
     db = store.db_path(args.db)
     if not os.path.exists(db):

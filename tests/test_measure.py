@@ -753,6 +753,27 @@ class TestSample:
         (own / ".gitignore").write_text("*.json\n*.md\n")
         assert measure.main(argv, now=T + 2 * HOUR) == 0 and len(list(own.glob("sample-*.md"))) == 1
 
+    def test_a_relative_out_is_judged_by_git_at_the_samples_own_path(self, db, alpha, beta, projects, repo, capsys,
+                                                                      monkeypatch):
+        """MUD-872 Codex run 2: from inside a repo, a relative --out whose
+        folder ignores everything but already tracks today's sample. Asked
+        about its own path, git says tracked, so the sample is not written."""
+        no_git_config(monkeypatch)
+        delivered_rosters(db, alpha, beta, T, 2)
+        now = T + 2 * HOUR
+        results = repo / "results"
+        results.mkdir()
+        (results / ".gitignore").write_text("*\n")
+        name = f"sample-{measure._utc(now, '%Y-%m-%d')}.md"
+        (results / name).write_text("tracked\n")
+        git("-C", str(repo), "add", "-f", f"results/{name}")
+        git("-C", str(repo), "commit", "-q", "-m", "a tracked sample")
+        monkeypatch.chdir(repo)
+        code = measure.main(["--db", db, "--projects", str(projects), "--out", "results", "--sample", "1"], now=now)
+        _out, err = capsys.readouterr()
+        assert code == 2 and len(err.splitlines()) == 1 and str(results / name) in err
+        assert (results / name).read_text() == "tracked\n"
+
     def test_a_sample_outside_any_repo_is_written_with_or_without_git(self, db, alpha, beta, projects, tmp_path,
                                                                      capsys, monkeypatch):
         no_git_config(monkeypatch)
