@@ -328,6 +328,25 @@ class TestRecompute:
         got = [(n.session, n.listed, n.asked, n.names["ticket"]) for n in pick(run(db, projects), kind="holders")]
         assert got == [("s3", ["s1"], {"ABC-101"}, {"ABC-101"})]
 
+    def test_a_file_holder_in_this_repo_shows_its_tickets_as_the_hook_does(self, db, alpha, beta, projects):
+        """MUD-872 Codex run 4: the prompt names only a file s1 edited in
+        another worktree of this repo. observe._shown shows s1's tickets for
+        this repo whatever matched, so the rebuilt notice renders the hook's
+        text, ticket included, and naming that ticket is a mention."""
+        start(db, "s1", alpha, T)
+        edit(db, "s1", alpha, T + MIN, alpha / "src" / "app.py", "t1")
+        prompt(db, "s2", beta, T + 2 * MIN, "Look at src/app.py")
+        ((_sid, ts, records, _k, detail),) = logged_rows(db, "first_prompt")
+        as_built = json.loads(detail)
+        text = notice.lines("first_prompt", as_built)
+        assert as_built["tickets"] == [] and "ticket ABC-101" in text[1]
+        forget(db)
+        old_row(db, ts, "s2", "first_prompt", json.loads(records), {"tickets": [], "files": as_built["files"]})
+        transcript(projects, "s2", agent("s2", ts + 5, said("ABC-101 is open")))
+        (n,) = pick(run(db, projects), kind="holders")
+        assert n.source == "recomputed" and notice.lines("first_prompt", n.detail) == text
+        assert (n.mention, n.mention_first) == ({"ticket"}, {"ticket"})
+
     def test_a_recomputed_roster_renders_the_text_of_the_as_built_detail(self, db, alpha, beta, projects):
         """For a session that stayed in one checkout, the detail the recompute
         builds renders to the text the hook's own detail renders to."""

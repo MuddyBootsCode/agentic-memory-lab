@@ -71,12 +71,13 @@ agent is judged by ``observe._counts_as_other``, one rule and not a copy.
 * A recomputed notice builds the detail the hook would have logged, in the
   as-built shape. Each listed session, in the order the notice lists them,
   follows ``observe._shown``: the folder of ``worktree_at``, the minutes since
-  it was seen, the branch and tickets only when its repo links are exactly this
-  repo (the ``ticket_in`` tickets for this repo, else its ``ticket`` links;
-  for holders, the tickets that matched), sorted, and up to three non-brief
-  files it edited in this repo in the last 60 minutes, most recent first. A
-  roster adds ``more``, holders add ``more`` and the row's tickets and files,
-  and a same-file notice is ``file``, ``age_s`` and ``other``.
+  it was seen, the branch and tickets when its repo links are exactly this repo
+  (the ``ticket_in`` tickets for this repo, else its ``ticket`` links, whatever
+  matched), otherwise for a holder the tickets that matched, sorted, and up to
+  three non-brief files it edited in this repo in the last 60 minutes, most
+  recent first. A roster adds ``more``, holders add ``more`` and the row's
+  tickets and files, and a same-file notice is ``file``, ``age_s`` and
+  ``other``.
 * A notice's names are what its text shows: ``notice.displayed`` of its
   detail, after the list limits and the shortening. A logged notice's detail is
   its row's, and so is a delivered roster or holders notice's. A delivered
@@ -465,7 +466,8 @@ def shown(st: Store, other, repo_key, ts, matched=None) -> dict:
         prefix = repo_key + "::"
         tickets = [key[len(prefix):] for _t, key in st.session_links(other, "ticket_in", ts) if key.startswith(prefix)]
         out["tickets"] = sorted(tickets or [key for _t, key in st.session_links(other, "ticket", ts)])
-    if matched is not None:
+    elif matched:
+        # As in observe._shown: only a holder elsewhere shows just the tickets that matched.
         out["tickets"] = sorted(matched)
     if repo_key:
         files = []
