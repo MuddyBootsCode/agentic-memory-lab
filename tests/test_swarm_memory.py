@@ -660,6 +660,22 @@ class TestWouldDeliver:
         (_, _, records, detail), = delivered(db, "brief_file")
         assert detail["tickets"] == ["ABC-101"] and records == [session_record(db, "s1")[0]]
 
+    def test_a_worker_reading_its_own_brief_gets_no_same_file_notice(self, db, repo):
+        """Codex run 5: a lead writes a brief into each worktree, and a file key
+        leaves out the checkout, so a worker reading its own brief matched the
+        lead's write of another worker's brief. Briefs are separate on purpose."""
+        a, b = wt(repo, "a"), wt(repo, "b")
+        for w in (a, b):
+            (w / "SWARM_BRIEF.md").write_text("Change src/app.py only.\n")
+        edit(db, "s1", b, T, b / "src" / "app.py", "t0")
+        for n, w in enumerate((a, b), 1):
+            tool_ok(db, "lead", repo, T + n, "Write", {"file_path": str(w / "SWARM_BRIEF.md"), "content": "x"}, f"t{n}")
+        start(db, "w1", a, T + MIN)
+        fire(db, "UserPromptSubmit", "w1", a, T + MIN, prompt="Read ./SWARM_BRIEF.md in this directory and follow it.")
+        tool_ok(db, "w1", a, T + 2 * MIN, "Read", {"file_path": str(a / "SWARM_BRIEF.md")}, "t3")
+        assert delivered(db, "same_file") == []
+        assert [(d[0], d[3]["files"]) for d in delivered(db, "brief_file")] == [("w1", ["src/app.py"])]
+
     def test_whoever_wrote_a_brief_file_is_not_a_holder_of_it(self, db, repo):
         tool_ok(db, "lead", repo, T, "Write", {"file_path": str(repo / "EPIC_BRIEF.md"), "content": "x"}, "t1")
         (repo / "EPIC_BRIEF.md").write_text("Read README.md first.\n")

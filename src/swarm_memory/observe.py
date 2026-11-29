@@ -63,7 +63,7 @@ and branch when it has worked in one repo.
   at the first Read of a brief elsewhere.
 * ``same_file``: at a session's first read or edit of a file (D23), another
   agent's edit of it within 60 minutes, once per session, file and other
-  session.
+  session. A brief file never gives one: each worker has its own.
 
 A row's detail holds only names the store already keeps: worktree and repo
 folder names, branches, tickets and repo-relative paths.
@@ -522,8 +522,11 @@ def _on_tool_success(con, call: Call, session, ts: float) -> dict:
 def _same_file(con, call: Call, desc: dict, ts: float) -> None:
     """Moment 3 (D23): at a session's first read or edit of a file, another
     agent's edit of it in the last 60 minutes, once per session, file and other
-    session. Who counts as another agent is D24."""
+    session. Who counts as another agent is D24. A brief file never gives one:
+    each worker has its own, and a file key leaves out the checkout."""
     for repo_key, name, mine, rel in desc["files"]:
+        if os.path.basename(rel) in BRIEF_FILES:
+            continue
         fk = rules.file_key(repo_key, rel)
         rows = con.execute(
             "SELECT r.id, r.session_id, r.ts, (SELECT w.key FROM link w WHERE w.record_id = r.id AND w.type = 'worktree')"
