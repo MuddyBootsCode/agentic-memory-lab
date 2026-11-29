@@ -4,8 +4,12 @@
 One read-only script that counts, for each of the three notices, how often a
 notice was followed by a visible reaction, before and after delivery.
 
-The store is never opened: the script copies it and its WAL to a temporary
-folder and reads the copy, so the store's bytes and locks are untouched.
+The store is read through SQLite: one read-only connection reads every table
+in one read transaction, so the counts come from one state of the store while
+hooks write to it. It writes nothing to the store or its WAL and never takes
+the write lock. Like any reader of a WAL store, it needs the store's ``-wal``
+and ``-shm`` files, and when they are missing SQLite creates them empty, so the
+store's folder must be writable.
 
 Kinds and sources
 
@@ -118,11 +122,10 @@ import json
 import os
 import random
 import re
-import shutil
 import sqlite3
 import sys
-import tempfile
 import time
+import urllib.parse
 from datetime import datetime, timezone
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -194,20 +197,9 @@ class Result:
         self.span = span  # (first, last, count) of the store's observed hook calls
 
 
-# ---------------------------------------------------------------- the store, read from a copy
+# ---------------------------------------------------------------- the store, read through SQLite
 
-def snapshot(db: str) -> tuple[sqlite3.Connection, str]:
-    """A connection to a private copy of the store and its WAL. The store
-    itself is never opened. A hook writing during the copy can only be missed."""
-    folder = tempfile.mkdtemp(prefix="swarm-measure-")
-    copy = os.path.join(folder, "store.sqlite3")
-    for suffix in ("", "-wal"):
-        if os.path.exists(db + suffix):
-            shutil.copyfile(db + suffix, copy + suffix)
-    return sqlite3.connect(copy), folder
-
-
-Act = collections.namedtuple("Act", "ts id sid agent kind action worktree file brief")
+Act =collections.namedtuple("Act", "ts id sid agent kind action worktree file brief")
 
 
 class Store:
@@ -295,6 +287,17 @@ class Store:
     def repo_at(self, sid, ts) -> str | None:
         linked = self.session_links(sid, "repo", ts)
         return linked[-1][1] if linked else None
+
+
+def read_store(db: str) -> Store:
+    """The store's rows from one read-only connection and one read transaction,
+    so every table comes from the same state while hooks write to it."""
+    con = sqlite3.connect(f"file:{urllib.parse.quote(os.path.abspath(db))}?mode=ro", uri=True, isolation_level=None)
+    try:
+        con.execute("BEGIN")
+        return Store(con)
+    finally:
+        con.close()
 
 
 # ---------------------------------------------------------------- notices from the rows
@@ -716,12 +719,7 @@ def count(notices) -> dict:
 # ---------------------------------------------------------------- the measurement
 
 def measure(db: str, projects: str, now: float) -> Result:
-    con, folder = snapshot(db)
-    try:
-        st = Store(con)
-    finally:
-        con.close()
-        shutil.rmtree(folder, ignore_errors=True)
+    st = read_store(db)
     built = as_built_rows(st)
     rules_live = min((e[1] for e in built), default=None)
     hi = rules_live if rules_live is not None else NEVER

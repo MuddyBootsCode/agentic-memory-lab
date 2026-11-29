@@ -5,6 +5,7 @@ a real git repo with two linked worktrees, and writes made-up transcripts into a
 temporary projects folder. Nothing here reads the live store.
 """
 
+import builtins
 import json
 import os
 import re
@@ -590,6 +591,35 @@ class TestTableAndCommandLine:
             holder.close()
         assert code == 0 and "| roster | before, logged | 1 |" in out
         assert after == before
+
+    def test_a_checkpoint_while_the_store_is_read_loses_no_row(self, db, alpha, beta, projects, monkeypatch):
+        """A connection that stays open keeps the last rows in the WAL, as a
+        running hook does. The moment the WAL is opened as a file, another
+        connection checkpoints it into the main file. A copy of the two files
+        would pair the main file from before the checkpoint with the WAL from
+        after it, and lose the rows. Read through SQLite, it loses none."""
+        store.connect(db).close()
+        keeper = sqlite3.connect(db)
+        keeper.execute("SELECT count(*) FROM event").fetchall()
+        try:
+            three_notices(db, alpha, beta, projects)
+            before = [(n.kind, n.source, n.session, n.ts) for n in run(db, projects).notices]
+            real_open = builtins.open
+
+            def open_after_a_checkpoint(file, *args, **kwargs):
+                if isinstance(file, (str, os.PathLike)) and os.fspath(file) == db + "-wal":
+                    other = sqlite3.connect(db)
+                    try:
+                        other.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+                    finally:
+                        other.close()
+                return real_open(file, *args, **kwargs)
+
+            monkeypatch.setattr(builtins, "open", open_after_a_checkpoint)
+            after = [(n.kind, n.source, n.session, n.ts) for n in run(db, projects).notices]
+        finally:
+            keeper.close()
+        assert len(before) == 3 and after == before
 
     def test_a_store_with_no_rows_prints_zeros_and_exits_0(self, db, projects, tmp_path, capsys):
         store.connect(db).close()
