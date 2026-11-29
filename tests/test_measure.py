@@ -886,6 +886,37 @@ class TestSample:
         assert code == 2 and not list(own.glob("sample-*.md")) and len(err.splitlines()) == 1
         assert "git was not found" in err
 
+    def test_an_out_folder_given_through_a_symlink_is_judged_where_it_is(self, db, alpha, beta, projects, repo,
+                                                                         tmp_path, capsys, monkeypatch):
+        """MUD-872 Codex run 4: --out is a symlink outside the repo to a folder
+        in it that ignores only *.json. At its real path the sample is in a work
+        tree that does not ignore it."""
+        no_git_config(monkeypatch)
+        delivered_rosters(db, alpha, beta, T, 2)
+        own = repo / "own"
+        own.mkdir()
+        (own / ".gitignore").write_text("*.json\n")
+        link = tmp_path / "link"
+        link.symlink_to(own)
+        code = measure.main(["--db", db, "--projects", str(projects), "--out", str(link), "--sample", "1"],
+                            now=T + 2 * HOUR)
+        _out, err = capsys.readouterr()
+        assert code == 2 and not list(own.glob("sample-*.md")) and len(err.splitlines()) == 1
+
+    def test_a_sample_path_that_is_a_symlink_is_not_written_through(self, db, alpha, beta, projects, tmp_path,
+                                                                    capsys, monkeypatch):
+        no_git_config(monkeypatch)
+        delivered_rosters(db, alpha, beta, T, 2)
+        now = T + 2 * HOUR
+        out = tmp_path / "out"
+        out.mkdir()
+        target = tmp_path / "elsewhere.md"
+        target.write_text("keep\n")
+        (out / f"sample-{measure._utc(now, '%Y-%m-%d')}.md").symlink_to(target)
+        code = measure.main(["--db", db, "--projects", str(projects), "--out", str(out), "--sample", "1"], now=now)
+        _out, err = capsys.readouterr()
+        assert code == 2 and len(err.splitlines()) == 1 and "symbolic link" in err and target.read_text() == "keep\n"
+
     def test_a_sample_outside_any_repo_is_written_with_or_without_git(self, db, alpha, beta, projects, tmp_path,
                                                                      capsys, monkeypatch):
         no_git_config(monkeypatch)

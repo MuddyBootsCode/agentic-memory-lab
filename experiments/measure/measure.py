@@ -142,13 +142,14 @@ transcript text, to ``sample-<date>.md`` in the ignored results folder: up to N
 delivered notices of each kind from the last 7 days, chosen with
 ``random.Random(<ISO year>-W<ISO week>)``, so every run in one week picks the
 same ones. The out folder gets a ``.gitignore`` holding ``*`` when it has none,
-so nothing written there is tracked, wherever the folder is. A sample is
-written outside any repo (neither the out folder nor a parent holds a ``.git``
-entry), with no git call. Inside one it is written only when
-``git check-ignore -q`` on its absolute path exits 0. Any other answer, git's
-own failures and a missing git included, writes no sample, prints one line
-with the path and the reason, and exits 2, after the table and the results
-file.
+so nothing written there is tracked, wherever the folder is. The out folder
+is resolved to its real path before anything is written, so a symlink to a
+folder in a repo is judged where it is. A sample is written outside any repo
+(neither the out folder nor a parent holds a ``.git`` entry), with no git call.
+Inside one it is written only when ``git check-ignore -q`` on its absolute path
+exits 0. Any other answer, git's own failures and a missing git included, and
+a sample path that is itself a symbolic link, write no sample: one line with
+the path and the reason, and exit 2, after the table and the results file.
 """
 
 from __future__ import annotations
@@ -925,25 +926,28 @@ def _in_a_repo(folder: str) -> bool:
 
 def _why_not_written(path: str) -> str | None:
     """Why the sample must not be written at ``path``, or None when it may be.
+    A path that is a symbolic link would put the text where the link points.
     Outside any repo nothing can stage it, and git is not asked. Inside one it
     fails closed: only ``git check-ignore -q`` exiting 0 (ignored) lets it be
-    written. git is given the absolute path: run in the folder, a relative one
-    would name another file."""
+    written. ``main`` resolves the out folder, so the folder judged is the real
+    one, and git is given the absolute path."""
     path = os.path.abspath(path)
+    if os.path.islink(path):
+        return "it is a symbolic link, so the text would go where the link points. Remove the link"
     if not _in_a_repo(os.path.dirname(path)):
         return None
     try:
         done = subprocess.run(["git", "-C", os.path.dirname(path), "check-ignore", "-q", path],
                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except FileNotFoundError:
-        return "git was not found to ask whether it is ignored"
+        return "it is in a git work tree, and git was not found to ask whether it is ignored"
     except OSError as exc:
-        return f"git could not run ({type(exc).__name__})"
+        return f"it is in a git work tree, and git could not run ({type(exc).__name__})"
     if done.returncode == 0:
         return None
     if done.returncode == 1:
-        return "git does not ignore it there"
-    return f"git check-ignore exited {done.returncode}"
+        return "it is in a git work tree that does not ignore it. Ignore it in the folder's .gitignore"
+    return f"it is in a git work tree, and git check-ignore exited {done.returncode}"
 
 
 def write_sample(res: Result, out: str, size: int, now: float) -> str | None:
@@ -979,8 +983,8 @@ def write_sample(res: Result, out: str, size: int, now: float) -> str | None:
     path = os.path.join(out, f"sample-{_utc(now, '%Y-%m-%d')}.md")
     why = _why_not_written(path)
     if why:
-        raise SampleNotIgnored(f"No sample written: {path} would hold transcript text inside a git work tree, and"
-                               f" {why}. Ignore it in the folder's .gitignore, or choose another --out.")
+        raise SampleNotIgnored(f"No sample written: {path} would hold transcript text, and {why},"
+                               " or choose another --out.")
     with open(path, "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines))
     return path
@@ -1000,7 +1004,7 @@ def parse_args(argv):
 
 def main(argv=None, now=None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
-    args.out = os.path.abspath(args.out)
+    args.out = os.path.realpath(args.out)  # the real folder, before anything is written, so git judges where it is
     now = time.time() if now is None else now
     db = store.db_path(args.db)
     if not os.path.exists(db):
