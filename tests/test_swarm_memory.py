@@ -565,6 +565,17 @@ class TestWouldDeliver:
             {"worktree": "other", "seen_min": 2, "tickets": ["ABC-101"], "repo": "other",
              "branch": "abc-101-elsewhere"}]}
 
+    def test_a_holder_whose_latest_edit_does_not_count_is_not_named_for_an_older_one(self, db, repo):
+        """Codex run 2: the file loop applied D24 while it looked for each
+        session's latest edit, so an older edit in another worktree counted when
+        the latest one, quiet in this checkout, did not."""
+        a, b = wt(repo, "a"), wt(repo, "b")
+        edit(db, "s1", b, T, b / "src" / "app.py", "t1")
+        edit(db, "s1", a, T + MIN, a / "src" / "app.py", "t2")
+        start(db, "s2", a, T + 10 * MIN)
+        fire(db, "UserPromptSubmit", "s2", a, T + 11 * MIN, prompt="Tidy src/app.py")
+        assert delivered(db, "session_start") == [] and delivered(db, "first_prompt") == []
+
     def test_a_file_holder_in_another_repo_is_not_named(self, db, repo, tmp_path):
         """D25: a session in another repo is named only for a ticket the prompt
         names, even when the prompt gives the path of a file in that repo."""

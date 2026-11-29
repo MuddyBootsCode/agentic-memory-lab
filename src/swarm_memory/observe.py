@@ -412,13 +412,15 @@ def _holders(con, call: Call, rid: int, text: str, bases: list, ts: float, momen
             (rules.file_key(repo_k, rel), call.sid, ts - WINDOW_S, repo_key, repo_key)).fetchall()
         latest: dict = {}
         for aid, other, seen, status, theirs in rows:
-            # D24 compares the worktree the named file was found in with the worktree of the other edit.
-            if other not in latest and _counts_as_other(named_in, theirs, seen, status, ts):
-                latest[other] = aid
-        if latest:
+            latest.setdefault(other, (aid, seen, status, theirs))
+        # D24 on each session's latest edit of the file only, as in _same_file. It
+        # compares the worktree the named file was found in with that edit's.
+        held = {other: aid for other, (aid, seen, status, theirs) in latest.items()
+                if _counts_as_other(named_in, theirs, seen, status, ts)}
+        if held:
             hit_files.append(rel)
-            shown += list(latest.values())
-            for other in latest:
+            shown += list(held.values())
+            for other in held:
                 who.setdefault(other, set())
     if shown:
         people = list(who)[:SHOWN_LIMIT]
