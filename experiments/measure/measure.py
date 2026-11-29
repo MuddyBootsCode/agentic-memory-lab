@@ -40,6 +40,15 @@ Kinds and sources
   session: a logged row whose triple the recompute produced is dropped.
 * Rows at or after a kind's switch-on time that were not delivered belong to
   neither period.
+* A logged same-file row whose key has a ``delivered|<key>`` row is left out:
+  its notice is the delivered one, and counting it before as well would put the
+  agent's answer to the delivery into the baseline.
+* A before notice is ``overlap`` when its receiving session was delivered any
+  notice, of any kind, after the notice's time and no later than the end of its
+  observation period: the later of the notice's time plus 60 minutes and the
+  end of its turn window. The turn, and the 30 or 60 minutes its action is
+  judged on, then hold what the agent did after it was shown a notice, so an
+  ``overlap`` notice is in no rate.
 
 Recompute
 
@@ -133,8 +142,10 @@ Action, from the receiving session's activity records, subagents included
 Reaction, pending and measured
 
 Each notice has the first status that holds: ``subagent`` (a subagent's call
-triggered it), ``pending`` (less than 60 minutes old), ``no transcript``,
-``no turn``, else ``measured``. Rates use measured notices only. A visible
+triggered it), ``pending`` (less than 60 minutes old), ``overlap`` (a before
+notice whose session was delivered a notice while it was observed, above),
+``no transcript``, ``no turn``, else ``measured``. Rates use measured notices
+only. A visible
 reaction is a mention or an action, reported under D28 and D29, and as first
 written.
 
@@ -191,7 +202,8 @@ COMMON_BRANCHES = {"main", "master", "HEAD"}
 SAME_FILE_ACTION_S = 30 * 60  # a same-file notice's file not edited in this long is an action
 LIST_ACTION_S = 60 * 60  # a roster or holders notice's files not edited in this long is an action
 PENDING_S = 60 * 60  # a notice younger than this is pending
-STATUSES = ("subagent", "pending", "no transcript", "no turn", "measured")  # each notice has the first that holds
+OBSERVED_S = 60 * 60  # a before notice is observed at least this long after its time
+STATUSES = ("subagent", "pending", "overlap", "no transcript", "no turn", "measured")  # each has the first that holds
 
 
 def _names() -> dict:
@@ -223,6 +235,7 @@ class Notice:
         self.moment, self.detail = moment, detail
         self.asked, self.file, self.other_worktree = set(asked), file, other_worktree
         self.window = None  # "no transcript", "no turn" or "read"
+        self.window_end = None  # when a read window ends: the prompt that ends it, else its last record
         self.records: list = []  # the window's transcript records, for the sample
         self.mention, self.mention_first = set(), set()  # kinds of name found, under D28 and as first written
         self.possible, self.action, self.action_first = False, None, False  # D29: action is None when not possible
@@ -442,12 +455,15 @@ def from_rows(st: Store, recomputed_triples=frozenset()) -> tuple[list, dict]:
         shown = sent.get("shown") if moment == "same_file" else None
         detail = shown if isinstance(shown, dict) else row[9] if row else {}
         out.append(_from_row(st, kind, "after", "delivered", ts, sid, agent, moment, records, detail))
+    delivered_keys = {e[8] for e in delivered if e[8]}
     for _eid, ts, _k, _h, sid, agent, moment, records, dedupe, detail in as_built_rows(st):
         kind = MOMENT_KIND[moment]
         if switch_on[kind] is not None and ts >= switch_on[kind]:
             continue
         if kind == "same_file" and _triple(dedupe) in recomputed_triples:
             continue
+        if kind == "same_file" and dedupe and f"delivered|{dedupe}" in delivered_keys:
+            continue  # its notice is the delivered one
         out.append(_from_row(st, kind, "before", "logged", ts, sid, agent, moment, records, detail))
     return out, switch_on
 
@@ -682,6 +698,13 @@ def window(records, ts):
     return after[:end]
 
 
+def window_end(records, ts, w) -> float:
+    """When the window ``w`` from ``ts`` ends: at the human prompt that ends it,
+    or, when it runs to the end of the transcript, at its last record."""
+    after = [r for r in records if r["ts"] >= ts]
+    return after[len(w)]["ts"] if len(w) < len(after) else w[-1]["ts"]
+
+
 def found(name, text) -> bool:
     """A name occurs with no letter, digit, ``_`` or ``-`` directly before or
     after it. Case-sensitive. A name shown cut, which starts with
@@ -767,7 +790,7 @@ def read_windows(st: Store, notices, projects: str) -> None:
             if w is None:
                 n.window = "no turn"
                 continue
-            n.window, n.records = "read", w
+            n.window, n.records, n.window_end = "read", w, window_end(records, n.ts, w)
             text = "\n".join(value for r in w for kind, value in r["blocks"] if kind == "text")
             n.mention, n.mention_first = mention(n, text, own_names(st, sid, n.ts, records),
                                                  rules.repo_name(n.repo) if n.repo else None)
@@ -795,12 +818,23 @@ def actions(st: Store, n: Notice) -> tuple[bool, bool | None, bool]:
     return True, act, act
 
 
-def judge(st: Store, n: Notice, now: float) -> None:
+def overlap(n: Notice, delivered_at: dict) -> bool:
+    """Whether a before notice's session was delivered a notice, of any kind,
+    after the notice's time and no later than the end of its observation
+    period: the later of the notice's time plus 60 minutes and the end of its
+    turn window."""
+    end = max(n.ts + OBSERVED_S, n.window_end or n.ts)
+    return n.period == "before" and any(n.ts < t <= end for t in delivered_at.get(n.session, ()))
+
+
+def judge(st: Store, n: Notice, now: float, delivered_at: dict) -> None:
     n.possible, n.action, n.action_first = actions(st, n)
     if n.subagent:
         n.status = "subagent"
     elif now - n.ts < PENDING_S:
         n.status = "pending"
+    elif overlap(n, delivered_at):
+        n.status = "overlap"
     elif n.window in ("no transcript", "no turn"):
         n.status = n.window
     else:
@@ -809,8 +843,8 @@ def judge(st: Store, n: Notice, now: float) -> None:
     n.reaction_first = bool(n.mention_first) or n.action_first
 
 
-COLUMNS = ("notices", "subagent", "no transcript", "no turn", "pending", "measured", "mention", "possible", "action",
-           "reaction", "reaction_first")
+COLUMNS = ("notices", "subagent", "no transcript", "no turn", "pending", "overlap", "measured", "mention", "possible",
+           "action", "reaction", "reaction_first")
 
 
 def count(notices) -> dict:
@@ -842,8 +876,12 @@ def measure(db: str, projects: str, now: float) -> Result:
     notices += recomputed
     notices.sort(key=lambda n: (n.ts, KINDS.index(n.kind), n.session))
     read_windows(st, notices, projects)
+    delivered_at = collections.defaultdict(list)  # session -> the times it was delivered a notice
+    for e in st.events:
+        if e[2] == "delivered" and e[4]:
+            delivered_at[e[4]].append(e[1])
     for n in notices:
-        judge(st, n, now)
+        judge(st, n, now, delivered_at)
     calls = [e[1] for e in st.events if e[2] == "observed"]
     span = (min(calls), max(calls), len(calls)) if calls else (None, None, 0)
     return Result(notices, rules_live, switch_on, recompute_check(st, rules_live), span)
@@ -853,8 +891,8 @@ def measure(db: str, projects: str, now: float) -> Result:
 
 PERIODS = (("before, recomputed", "before", "recomputed"), ("before, logged", "before", "logged"),
            ("before, all", "before", None), ("after", "after", None))
-HEADINGS = ("Notice", "Period", "Notices", "Subagent", "No transcript", "No turn", "Pending", "Measured", "Mention",
-            "Action possible", "Action", "Reaction", "Reaction as first written")
+HEADINGS = ("Notice", "Period", "Notices", "Subagent", "No transcript", "No turn", "Pending", "Overlap", "Measured",
+            "Mention", "Action possible", "Action", "Reaction", "Reaction as first written")
 
 
 def _utc(ts, fmt="%Y-%m-%d %H:%M") -> str:

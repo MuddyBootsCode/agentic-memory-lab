@@ -183,6 +183,17 @@ class TestNoticesFromTheStore:
         (n,) = pick(run(db, projects), kind="same_file", period="after")
         assert n.names["branch"] == {"agent/abc-101-alpha"}, "a row without shown falls back to the logged row"
 
+    def test_a_same_file_notice_logged_then_delivered_is_one_after_notice(self, db, alpha, beta, projects):
+        """MUD-872 Codex run 5: logged with the switch off at a read, delivered
+        at the next read a minute later, then one answer. Its notice is the
+        delivered one, so the logged row is not a before notice as well."""
+        edit(db, "s1", alpha, T, alpha / "src" / "app.py", "t1")
+        read(db, "s2", beta, T + 2 * MIN, beta / "src" / "app.py", "t2")
+        switch_on(db, "same_file")
+        read(db, "s2", beta, T + 3 * MIN, beta / "src" / "app.py", "t3")
+        answered(projects, "s2", T + 3 * MIN)
+        assert [(n.period, n.source) for n in pick(run(db, projects), kind="same_file")] == [("after", "delivered")]
+
     def test_with_every_switch_off_the_as_built_rows_are_before_logged_notices(self, db, alpha, beta, projects):
         edit(db, "s1", alpha, T, alpha / "src" / "app.py", "t1")
         start(db, "s2", beta, T + MIN)
@@ -698,6 +709,35 @@ class TestActionsAndReaction:
         c = measure.count([n])
         assert (n.subagent, n.status, c["subagent"], c["measured"], c["reaction"]) == (True, "subagent", 1, 0, 0)
 
+    def test_a_before_notice_whose_session_is_delivered_one_in_its_turn_is_overlap(self, db, alpha, beta, projects):
+        """MUD-872 Codex run 5: a roster logged with the switch off, then a
+        same-file notice delivered to s2 ten minutes later in the same turn.
+        What s2 did then may answer the delivered notice, so the roster is
+        overlap and in no rate."""
+        roster_for_s2(db, alpha, beta)
+        switch_on(db, "same_file")
+        read(db, "s2", beta, S2 + 10 * MIN, beta / "src" / "app.py", "t2")
+        transcript(projects, "s2", human("s2", S2 + 1, "go"), agent("s2", S2 + 5, said("alpha is here")),
+                   agent("s2", S2 + 10 * MIN + 5, said("done")))
+        res = run(db, projects)
+        (n,) = pick(res, kind="roster")
+        assert n.status == "overlap" and [(m.period, m.source) for m in pick(res, kind="same_file")] == [
+            ("after", "delivered")]
+        c = measure.count([n])
+        assert (c["overlap"], c["measured"], c["mention"], c["reaction"], c["reaction_first"]) == (1, 0, 0, 0, 0)
+
+    def test_a_before_notice_whose_session_is_delivered_one_after_its_hour_and_turn_is_measured(self, db, alpha,
+                                                                                                beta, projects):
+        roster_for_s2(db, alpha, beta)
+        transcript(projects, "s2", human("s2", S2 + 1, "go"), agent("s2", S2 + 5, said("ok")),
+                   human("s2", S2 + 30 * MIN, "next"))
+        edit(db, "s1", alpha, S2 + 2 * HOUR - MIN, alpha / "src" / "app.py", "t5")
+        switch_on(db, "same_file")
+        read(db, "s2", beta, S2 + 2 * HOUR, beta / "src" / "app.py", "t6")
+        res = run(db, projects)
+        (n,) = pick(res, kind="roster")
+        assert n.status == "measured" and len(pick(res, kind="same_file", period="after")) == 1
+
     def test_a_reaction_is_a_mention_alone_or_an_action_alone(self, db, alpha, beta, projects):
         roster_for_s2(db, alpha, beta)
         start(db, "s3", beta, T + 5 * MIN)
@@ -739,11 +779,14 @@ class TestTableAndCommandLine:
             [f"| {kind}", period] for kind in ("roster", "holders", "same_file")
             for period in ("before, recomputed", "before, logged", "before, all", "after")]
         table = {tuple(r.strip("| ").split(" | ")[:2]): r.strip("| ").split(" | ")[2:] for r in rows}
-        assert table[("roster", "before, logged")] == "1 0 0 0 0 1 1 1 0 1 1".split()
-        assert table[("holders", "before, logged")] == "1 0 0 0 0 1 0 1 0 0 0".split()
-        assert table[("same_file", "before, logged")] == "1 0 0 0 0 1 0 1 0 0 0".split()
+        header = next(line for line in out.splitlines() if line.startswith("| Notice"))
+        assert header.strip("| ").split(" | ")[2:9] == ["Notices", "Subagent", "No transcript", "No turn", "Pending",
+                                                        "Overlap", "Measured"]
+        assert table[("roster", "before, logged")] == "1 0 0 0 0 0 1 1 1 0 1 1".split()
+        assert table[("holders", "before, logged")] == "1 0 0 0 0 0 1 0 1 0 0 0".split()
+        assert table[("same_file", "before, logged")] == "1 0 0 0 0 0 1 0 1 0 0 0".split()
         assert table[("roster", "before, all")] == table[("roster", "before, logged")]
-        assert table[("same_file", "after")] == ["0"] * 11
+        assert table[("same_file", "after")] == ["0"] * 12
 
     def test_no_transcript_or_prompt_text_and_no_name_reaches_the_output(self, db, alpha, beta, projects, tmp_path,
                                                                         capsys):
@@ -821,7 +864,7 @@ class TestTableAndCommandLine:
         store.connect(db).close()
         code, out = cli(capsys, "--db", db, "--projects", str(projects), "--out", str(tmp_path / "out"))
         rows = [line for line in out.splitlines() if line.startswith("| ") and not line.startswith("| Notice")]
-        assert code == 0 and len(rows) == 12 and all(r.strip("| ").split(" | ")[2:] == ["0"] * 11 for r in rows)
+        assert code == 0 and len(rows) == 12 and all(r.strip("| ").split(" | ")[2:] == ["0"] * 12 for r in rows)
 
     def test_the_paths_are_honoured_and_the_default_out_is_the_ignored_results_folder(self, db, alpha, beta,
                                                                                      projects, tmp_path, capsys):
