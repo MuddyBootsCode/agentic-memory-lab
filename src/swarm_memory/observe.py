@@ -95,7 +95,11 @@ prints and flushes it, then ``confirm`` logs one ``delivered`` event per notice
 in a second short transaction. A write that fails logs nothing, so a same-file
 notice is offered again. A busy store at confirm is a skip counted in the side
 file: the notice was written but not logged, so a same-file notice may be
-offered once more. The ``observed`` row counts what the call ``offered``, not
+offered once more. Two hook calls of one session on the same file that overlap
+(parallel tool calls, or the main agent and a subagent) can both find a
+same-file notice not yet delivered and both print it, so it is delivered at
+least once, not exactly once; its dedupe key keeps one ``delivered`` row. The
+``observed`` row counts what the call ``offered``, not
 what was delivered. A ``delivered`` event holds the moment, the dedupe key
 (same-file notices only), the length of the text, and the records of exactly
 the sessions its text lists: a session's own record when it is on a roster or

@@ -1243,6 +1243,23 @@ class TestDelivery:
             HEADER + "\nsrc/app.py was edited 2 min ago by another session in worktree a")
         assert [m for _, m, _, _, _ in sent(db)] == ["same_file"]
 
+    def test_two_overlapping_reads_can_both_offer_a_same_file_notice(self, db, repo):
+        """At least once, not exactly once: two calls of one session on one file
+        that overlap both find the notice not yet delivered before either
+        confirms it, so both print it, and its dedupe key keeps one row."""
+        a, b = wt(repo, "a"), wt(repo, "b")
+        switch_on(db, "same_file")
+        edit(db, "s1", a, T, a / "src" / "app.py", "t1")
+        deliveries = []
+        for n in (2, 3):
+            payload = {"hook_event_name": "PostToolUse", "session_id": "s2", "cwd": str(b), "tool_name": "Read",
+                       "tool_input": {"file_path": str(b / "src" / "app.py")}, "tool_use_id": f"t{n}", "tool_response": {}}
+            deliveries.append(observe.run(json.dumps(payload), db_arg=db, ts=T + n * MIN))
+        assert all(d is not None for d in deliveries)
+        for d in deliveries:
+            observe.confirm(d)
+        assert [m for _, m, _, _, _ in sent(db)] == ["same_file"]
+
     def test_a_busy_store_at_confirm_logs_nothing_counts_a_skip_and_raises_nothing(self, db, repo):
         """Codex run 3: the notice was written, the store is busy, so the
         confirm step skips and counts it; the notice may be offered once more."""
