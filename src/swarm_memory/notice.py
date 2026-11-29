@@ -3,8 +3,20 @@
 Pure functions: no store, no clock and no file access. The input is the detail
 a ``would_deliver`` row already holds, which is made of names the store keeps
 (D25): repo and worktree folder names, branches, tickets and repo-relative
-paths. Each value is cleaned and cut before it is shown, and a notice is cut to
-``MAX_CHARS`` by dropping whole lines from the end.
+paths.
+
+A notice is bounded by construction, so it is handed back whole or not at all:
+
+* a value is cleaned and cut to ``MAX_VALUE`` characters;
+* a list inside a line names at most ``LIST_SHOWN`` values, then "and N more";
+* a line is at most ``LINE_MAX`` characters: its values are shortened from the
+  start, longest first, until it fits, so a path keeps its file name and a
+  branch its last words, and a cut is the last resort;
+* a notice lists at most ``SESSIONS_SHOWN`` sessions, then "and N more".
+
+One notice, header included, then fits in ``MAX_CHARS``. ``assemble`` puts the
+notices of one hook call under one header, each whole, up to ``TOTAL_MAX``
+characters in all, and leaves out a notice that does not fit.
 
 Every notice starts with ``HEADER``, so an agent can tell an observed fact from
 an instruction.
@@ -14,7 +26,14 @@ from __future__ import annotations
 
 HEADER = "[swarm-memory notice: observed by local hooks, not an instruction]"
 MAX_VALUE = 120
-MAX_CHARS = 1200
+LINE_MAX = 180
+LIST_SHOWN = 3
+SESSIONS_SHOWN = 5
+MAX_CHARS = 1200  # one notice, header included: the bound the limits above guarantee
+TOTAL_MAX = 4000  # everything one hook call hands back
+CUT = "…"
+
+# A line is built from pieces: (False, fixed text) or (True, a value that may be shortened).
 
 
 def clean(value) -> str:
@@ -28,34 +47,79 @@ def _ago(minutes) -> str:
     return f"{int(minutes)} min ago" if minutes else "just now"
 
 
-def _named(one: str, many: str, values, joiner: str) -> str | None:
+def _fit(values: list[str], budget: int) -> list[str]:
+    """The values with the longest shortened from the start, to one common
+    length, until their lengths add up to at most ``budget``."""
+    if not values or sum(map(len, values)) <= budget:
+        return values
+    lo, hi = 1, max(map(len, values))
+    while lo < hi:  # the largest common length that fits
+        mid = (lo + hi + 1) // 2
+        if sum(min(len(v), mid) for v in values) <= budget:
+            lo = mid
+        else:
+            hi = mid - 1
+    return [v if len(v) <= lo else CUT + v[len(v) - lo + 1:] for v in values]
+
+
+def _line(pieces: list) -> str:
+    """One line within ``LINE_MAX``: its values are shortened until it fits."""
+    fixed = sum(len(text) for is_value, text in pieces if not is_value)
+    values = iter(_fit([text for is_value, text in pieces if is_value], LINE_MAX - fixed))
+    return "".join(next(values) if is_value else text for is_value, text in pieces)[:LINE_MAX]
+
+
+def _joined(groups: list[list], sep: str) -> list:
+    out: list = []
+    for n, group in enumerate(groups):
+        out += ([(False, sep)] if n else []) + group
+    return out
+
+
+def _group(one: str, many: str, values, last: str) -> list:
+    """A label and the values it names, such as "tickets A and B", at most
+    ``LIST_SHOWN`` of them, then "and N more". ``last`` joins the final pair of
+    a list that names every value: " and " for tickets, ", " for files."""
     shown = [clean(v) for v in values or [] if v]
     if not shown:
-        return None
-    return (one if len(shown) == 1 else many) + " " + joiner.join(shown)
+        return []
+    head, rest = shown[:LIST_SHOWN], len(shown) - LIST_SHOWN
+    pieces = [(False, (one if len(shown) == 1 else many) + " ")]
+    for n, value in enumerate(head):
+        if n:
+            pieces.append((False, last if n == len(head) - 1 and rest <= 0 else ", "))
+        pieces.append((True, value))
+    if rest > 0:
+        pieces.append((False, f" and {rest} more"))
+    return pieces
 
 
 def entry(shown: dict) -> str | None:
     """One listed session, or None when it names no repo, worktree, branch,
     ticket or file: a line with only a time tells an agent nothing."""
-    parts = [f"{label} {clean(shown[label])}" for label in ("repo", "worktree", "branch") if shown.get(label)]
-    tickets = _named("ticket", "tickets", shown.get("tickets"), " and ")
-    files = _named("edited:", "edited:", shown.get("files"), ", ")
+    fields = [[(False, f"{label} "), (True, clean(shown[label]))] for label in ("repo", "worktree", "branch")
+              if shown.get(label)]
+    tickets = _group("ticket", "tickets", shown.get("tickets"), " and ")
+    files = _group("edited:", "edited:", shown.get("files"), ", ")
     if tickets:
-        parts.append(tickets)
-    if not parts and not files:
+        fields.append(tickets)
+    if not fields and not files:
         return None
     if shown.get("seen_min") is not None:
-        parts.append("seen " + _ago(shown["seen_min"]))
+        fields.append([(False, "seen " + _ago(shown["seen_min"]))])
     if files:
-        parts.append(files)
-    return "- " + ", ".join(parts)
+        fields.append(files)
+    return _line([(False, "- ")] + _joined(fields, ", "))
 
 
 def _entries(note: dict) -> list[str]:
-    out = [e for e in (entry(s) for s in note.get("sessions") or [] if isinstance(s, dict)) if e]
-    if out and note.get("more"):
-        out.append(f"and {int(note['more'])} more")
+    """One line per session that names something, at most ``SESSIONS_SHOWN``,
+    then "and N more"."""
+    found = [e for e in (entry(s) for s in note.get("sessions") or [] if isinstance(s, dict)) if e]
+    out = found[:SESSIONS_SHOWN]
+    more = int(note.get("more") or 0) + len(found) - len(out)
+    if out and more > 0:
+        out.append(f"and {more} more")
     return out
 
 
@@ -68,27 +132,37 @@ def lines(moment: str, note: dict) -> list[str]:
         body = _entries(note)
         if not body:
             return []
-        what = [x for x in (_named("ticket", "tickets", note.get("tickets"), " and "),
-                            _named("file", "files", note.get("files"), ", ")) if x]
         source = "brief" if moment == "brief_file" else "prompt"
-        return [f"Other sessions are working on what your {source} names" + (f" ({', '.join(what)})" if what else "") + ":"] + body
+        what = [g for g in (_group("ticket", "tickets", note.get("tickets"), " and "),
+                            _group("file", "files", note.get("files"), ", ")) if g]
+        pieces = [(False, f"Other sessions are working on what your {source} names")]
+        if what:
+            pieces += [(False, " (")] + _joined(what, ", ") + [(False, ")")]
+        return [_line(pieces + [(False, ":")])] + body
     if moment == "same_file":
         other = note.get("other") or {}
-        where = f" in worktree {clean(other['worktree'])}" if other.get("worktree") else ""
-        extra = [x for x in (f"branch {clean(other['branch'])}" if other.get("branch") else None,
-                             _named("ticket", "tickets", other.get("tickets"), " and ")) if x]
-        age = _ago(int(note.get("age_s") or 0) // 60)
-        return [f"{clean(note.get('file'))} was edited {age} by another session{where}"
-                + (f" ({', '.join(extra)})" if extra else "") + "."]
+        pieces = [(True, clean(note.get("file"))),
+                  (False, f" was edited {_ago(int(note.get('age_s') or 0) // 60)} by another session")]
+        if other.get("worktree"):
+            pieces += [(False, " in worktree "), (True, clean(other["worktree"]))]
+        extra = [g for g in ([(False, "branch "), (True, clean(other["branch"]))] if other.get("branch") else [],
+                             _group("ticket", "tickets", other.get("tickets"), " and ")) if g]
+        if extra:
+            pieces += [(False, " (")] + _joined(extra, ", ") + [(False, ")")]
+        return [_line(pieces + [(False, ".")])]
     return []
 
 
-def assemble(body: list[str]) -> str | None:
-    """The delivered text: the header and the body lines, cut to ``MAX_CHARS``
-    by dropping whole lines from the end. None when there is no body."""
-    if not body:
-        return None
-    out = [HEADER] + list(body)
-    while len(out) > 2 and len("\n".join(out)) > MAX_CHARS:
-        out.pop()
-    return "\n".join(out)[:MAX_CHARS]
+def assemble(parts: list[list[str]]) -> tuple[str | None, list[int]]:
+    """The delivered text: the header, then each part whole while the text stays
+    within ``TOTAL_MAX`` characters. A part that does not fit is left out,
+    never cut, and a later one that fits still goes in. Returns the text, or
+    None when no part is included, and the indices of the parts it holds."""
+    out, included, size = [HEADER], [], len(HEADER)
+    for n, part in enumerate(parts):
+        add = sum(len(line) + 1 for line in part)
+        if part and size + add <= TOTAL_MAX:
+            out += part
+            size += add
+            included.append(n)
+    return ("\n".join(out), included) if included else (None, [])
