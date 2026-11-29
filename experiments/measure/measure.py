@@ -23,6 +23,10 @@ Kinds and sources
 * Before, logged: ``would_deliver`` rows in the as-built shape (moment
   ``same_file``, or a roster or holders row whose detail has ``sessions``)
   earlier than the kind's switch-on time.
+* A logged or delivered notice lists the sessions its row names. A logged
+  holders row names every holder's records, so when it names more than five
+  sessions the notice lists the five the hook showed, in the hook's order
+  (below).
 * The rules-live time is the time of the earliest as-built row of any kind.
 * Before, recomputed: for hook calls earlier than the rules-live time, what the
   as-built rules would have logged. Old-shape rows are never counted as they
@@ -48,12 +52,16 @@ agent is judged by ``observe._counts_as_other``, one rule and not a copy.
 * Roster: each old-shape session-start row is judged again, record by
   record. The session of a record is kept when it was seen in the last 60
   minutes, has not ended and counts as another agent, with ``worktree_at`` of
-  both sessions. Listed are the kept sessions, most recently seen first, and
-  five are shown. The repo, for the names, is the receiving session's latest
+  both sessions. The repo, for the names, is the receiving session's latest
   ``repo`` link added by T.
 * Holders: the prompt is not stored, so each old-shape first-prompt or brief
   row is judged again, record by record. ``worktree_at`` of the receiving
   session stands in for the worktree the named file was found in.
+* A recomputed roster or holders notice lists the first five kept sessions,
+  the ones it shows, as a logged or delivered notice does, and ``kept`` counts
+  them all. A roster puts the most recently seen first. Holders are in the
+  hook's order: holders of the prompt's tickets in ticket order, most recently
+  seen first, then editors of its files in file order, latest edit first.
 * Names follow ``observe._shown``: the folder of ``worktree_at``, the branch and
   tickets only when the session's repo links are exactly this repo (the
   ``ticket_in`` tickets for this repo, else its ``ticket`` links; for holders,
@@ -90,8 +98,8 @@ Action, from the receiving session's activity records, subagents included
 
 * Same file: no edit of the file in the 30 minutes after T, or a read of the
   file in the other session's worktree after T and before the next edit.
-* Roster and holders: with F the non-brief files the listed sessions edited in
-  the 60 minutes up to T, no edit of a file of F in the 60 minutes after T. As
+* Roster and holders: with F the non-brief files the listed sessions (the five
+  or fewer the notice shows) edited in the 60 minutes up to T, no edit of a file of F in the 60 minutes after T. As
   first written that is true when F is empty. Under D29 (proposed) an empty F
   makes the action not possible, and it does not count.
 
@@ -173,12 +181,13 @@ class Notice:
     subagent's call triggered it, the listed other sessions and the names it
     shows. ``asked`` holds what a holders prompt or brief named. ``file`` and
     ``other_worktree`` are a same-file notice's file key and the worktree of
-    the other session's edit."""
+    the other session's edit. ``kept`` is, for a recomputed roster or holders
+    notice, how many sessions counted. ``listed`` holds the five it shows."""
 
     def __init__(self, kind, period, source, ts, session, subagent, listed, names, repo=None, asked=(),
-                 file=None, other_worktree=None):
+                 file=None, other_worktree=None, kept=None):
         self.kind, self.period, self.source, self.ts, self.session = kind, period, source, ts, session
-        self.subagent, self.listed, self.names, self.repo = subagent, list(listed), names, repo
+        self.subagent, self.listed, self.names, self.repo, self.kept = subagent, list(listed), names, repo, kept
         self.asked, self.file, self.other_worktree = set(asked), file, other_worktree
         self.window = None  # "no transcript", "no turn" or "read"
         self.records: list = []  # the window's transcript records, for the sample
@@ -334,8 +343,41 @@ def _triple(dedupe) -> tuple | None:
     return sid, fk, other
 
 
+def _sessions_named(st: Store, records, sid) -> list:
+    """The other sessions a row's records belong to, in record order."""
+    return list(dict.fromkeys(s for s in (st.session_of(r) for r in records) if s and s != sid))
+
+
+def _holder_rank(st: Store, ts, record_id, detail) -> tuple:
+    """Where the hook shows the holder a holders row's record names: holders of
+    the prompt's tickets first, in ticket order and most recently seen first,
+    then editors of its files, in file order and latest edit first."""
+    r = st.records[record_id]
+    if r[1] == "session":
+        tickets = detail.get("tickets") or []
+        held = {key for _t, key in st.session_links(r[4], "ticket", ts)}
+        first = next((i for i, t in enumerate(tickets) if t in held), len(tickets))
+        return 0, first, -(st.seen_at(r[4], ts) or 0.0), 0
+    files = detail.get("files") or []
+    rel = _rel(st.link(record_id, "file") or "")
+    return 1, files.index(rel) if rel in files else len(files), -r[2], -record_id
+
+
+def _in_hook_order(st: Store, ts, sid, records, detail) -> list:
+    """The other sessions a holders row names, in the order the hook shows them."""
+    rank = {}
+    for record_id in records:
+        other = st.session_of(record_id)
+        if other and other != sid:
+            key = _holder_rank(st, ts, record_id, detail)
+            rank[other] = min(rank.get(other, key), key)
+    return sorted(rank, key=rank.get)
+
+
 def _from_row(st: Store, kind, period, source, ts, sid, agent, moment, records, detail) -> Notice:
-    listed = list(dict.fromkeys(s for s in (st.session_of(r) for r in records) if s and s != sid))
+    listed = _sessions_named(st, records, sid)
+    if kind == "holders" and len(listed) > SHOWN_LIMIT:
+        listed = _in_hook_order(st, ts, sid, records, detail)[:SHOWN_LIMIT]
     file = other_worktree = None
     if moment == "same_file" and records:
         file, other_worktree = st.link(records[0], "file"), st.link(records[0], "worktree")
@@ -454,10 +496,6 @@ def _counts(st: Store, mine, other, ts) -> float | None:
     return None
 
 
-def _sessions_named(st: Store, records, sid) -> list:
-    return list(dict.fromkeys(s for s in (st.session_of(r) for r in records) if s and s != sid))
-
-
 def recompute_roster(st: Store, hi: float) -> list:
     out = []
     for _eid, ts, kind, _h, sid, agent, moment, records, _k, detail in st.events:
@@ -472,7 +510,8 @@ def recompute_roster(st: Store, hi: float) -> list:
         if listed:
             repo = st.repo_at(sid, ts)
             names = _union(shown(st, o, repo, ts) for o in listed[:SHOWN_LIMIT])
-            out.append(Notice("roster", "before", "recomputed", ts, sid, agent is not None, listed, names, repo=repo))
+            out.append(Notice("roster", "before", "recomputed", ts, sid, agent is not None, listed[:SHOWN_LIMIT], names,
+                              repo=repo, kept=len(listed)))
     return out
 
 
@@ -482,7 +521,7 @@ def recompute_holders(st: Store, hi: float) -> list:
         if kind != "would_deliver" or MOMENT_KIND.get(moment) != "holders" or _as_built(moment, detail) or ts >= hi:
             continue
         asked_tickets = set(detail.get("tickets") or [])
-        mine, kept = st.worktree_at(sid, ts), {}
+        mine, kept, rank = st.worktree_at(sid, ts), {}, {}
         for record_id in records:
             r = st.records.get(record_id)
             other = r[4] if r else None
@@ -496,12 +535,15 @@ def recompute_holders(st: Store, hi: float) -> list:
                 theirs, matched = st.link(record_id, "worktree"), set()
             if observe._counts_as_other(mine, theirs, seen, "active", ts):
                 kept.setdefault(other, set()).update(matched)
+                key = _holder_rank(st, ts, record_id, detail)
+                rank[other] = min(rank.get(other, key), key)
         if kept:
             repo = st.repo_at(sid, ts)
-            names = _union(shown(st, o, repo, ts, matched=m) for o, m in list(kept.items())[:SHOWN_LIMIT])
+            people = sorted(kept, key=rank.get)[:SHOWN_LIMIT]
+            names = _union(shown(st, o, repo, ts, matched=kept[o]) for o in people)
             asked = asked_tickets | set(detail.get("files") or [])
-            out.append(Notice("holders", "before", "recomputed", ts, sid, agent is not None, list(kept), names,
-                              repo=repo, asked=asked))
+            out.append(Notice("holders", "before", "recomputed", ts, sid, agent is not None, people, names,
+                              repo=repo, asked=asked, kept=len(kept)))
     return out
 
 

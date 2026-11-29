@@ -228,6 +228,16 @@ def forget(db):
     write(db, "DELETE FROM event WHERE kind = 'would_deliver'")
 
 
+def six_holders(db, alpha):
+    """Six sessions on alpha's branch, so each holds ABC-101. k0 starts first and
+    is the only one that edits a file. k1 to k5 start a minute apart after it, so
+    k0 is the one seen least recently."""
+    start(db, "k0", alpha, T)
+    edit(db, "k0", alpha, T + MIN / 2, alpha / "src" / "app.py", "t0")
+    for k in range(1, 6):
+        start(db, f"k{k}", alpha, T + k * MIN)
+
+
 class TestRecompute:
     def test_the_recompute_gives_the_triples_and_times_the_hooks_logged(self, db, alpha, beta, projects):
         """A read and an edit as the first touch."""
@@ -286,7 +296,7 @@ class TestRecompute:
         res = run(db, projects)
         assert [n.listed for n in pick(res, kind="roster", session="s2")] == [["far"]]
         (n,) = pick(res, kind="roster", session="s3")
-        assert n.listed == [f"k{k}" for k in (5, 4, 3, 2, 1, 0)]
+        assert (n.listed, n.kept) == ([f"k{k}" for k in (5, 4, 3, 2, 1)], 6)
         assert n.names["file"] == {f"k{k}.txt" for k in (5, 4, 3, 2, 1)}
 
     def test_an_old_roster_row_with_only_a_quiet_or_ended_candidate_gives_nothing(self, db, alpha, beta, projects):
@@ -501,6 +511,31 @@ class TestActionsAndReaction:
         start(db, "s2", beta, T + MIN)
         (n,) = pick(run(db, projects), kind="roster")
         assert (n.possible, n.action, n.action_first) == (False, None, True)
+
+    def test_six_kept_where_only_the_sixth_edited_a_file_is_not_possible(self, db, alpha, beta, projects):
+        """A recomputed roster or holders notice lists the five it shows, as a
+        delivered one does, so the sixth's file is not one to avoid. Holders
+        are shown in the hook's order, most recently seen first."""
+        six_holders(db, alpha)
+        start(db, "s2", beta, T + 10 * MIN)
+        prompt(db, "s2", beta, T + 11 * MIN, "Fix ABC-101")
+        six = [rid(db, f"k{k}") for k in range(6)]
+        forget(db)
+        old_row(db, T + 10 * MIN, "s2", "session_start", six, {"repo": "proj", "source": "startup"})
+        old_row(db, T + 11 * MIN, "s2", "first_prompt", six, {"tickets": ["ABC-101"], "files": []})
+        five = [f"k{k}" for k in (5, 4, 3, 2, 1)]
+        got = [(n.kind, n.source, n.listed, n.kept, n.possible, n.action) for n in pick(run(db, projects), session="s2")]
+        assert got == [("roster", "recomputed", five, 6, False, None), ("holders", "recomputed", five, 6, False, None)]
+
+    def test_a_logged_holders_row_lists_the_five_the_hook_showed(self, db, alpha, beta, projects):
+        """The hook names every holder's records in the row, but shows five."""
+        six_holders(db, alpha)
+        prompt(db, "s2", beta, T + 11 * MIN, "Fix ABC-101")
+        (row,) = logged_rows(db, "first_prompt")
+        assert len(json.loads(row[2])) == 6 and json.loads(row[4])["more"] == 1
+        (n,) = pick(run(db, projects), kind="holders")
+        assert (n.kind, n.source, n.listed, n.possible, n.action) == (
+            "holders", "logged", [f"k{k}" for k in (5, 4, 3, 2, 1)], False, None)
 
     def test_a_notice_less_than_60_minutes_old_is_pending_and_in_no_rate(self, db, alpha, beta, projects):
         roster_for_s2(db, alpha, beta)
