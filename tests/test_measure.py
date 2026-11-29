@@ -475,6 +475,35 @@ class TestWindowAndMention:
         (n,) = pick(run(db, projects), kind="roster")
         assert (n.window, n.mention_first) == ("read", set())
 
+    def test_a_worktree_the_session_moves_into_after_the_notice_still_counts_under_d28(self, db, alpha, beta,
+                                                                                        projects):
+        """MUD-872 Codex run 3: s2 names alpha and its branch, then works from
+        alpha. What s2 gained after the notice is not its own for that notice,
+        so a later run counts the same."""
+        roster_for_s2(db, alpha, beta)
+        transcript(projects, "s2", agent("s2", S2 + 5, said("alpha is on agent/abc-101-alpha")))
+        tool(db, "s2", alpha, S2 + 6 * MIN, "Bash", {"command": "ls"}, "t9")
+        (n,) = pick(run(db, projects), kind="roster")
+        assert (n.mention, n.mention_first) == ({"worktree", "branch"}, {"worktree", "branch"})
+
+    def test_a_ticket_the_session_gains_after_the_notice_still_counts_under_d28(self, db, alpha, beta, projects):
+        roster_for_s2(db, alpha, beta)
+        transcript(projects, "s2", agent("s2", S2 + 5, said("ABC-101 is taken")))
+        tool(db, "s2", alpha, S2 + 6 * MIN, "Bash", {"command": "ls"}, "t9")
+        (n,) = pick(run(db, projects), kind="roster")
+        assert (n.mention, n.mention_first) == ({"ticket"}, {"ticket"})
+
+    def test_a_name_the_session_had_before_the_notice_is_still_left_out(self, db, alpha, beta, projects):
+        """s2 worked from alpha before it resumed in beta, so alpha, its branch
+        and its ticket are s2's own for the roster at the resume."""
+        start(db, "s1", alpha, T)
+        edit(db, "s1", alpha, T + MIN, alpha / "src" / "app.py", "t1")
+        tool(db, "s2", alpha, T + 3 * MIN, "Bash", {"command": "ls"}, "t0")
+        hook(db, "SessionStart", "s2", beta, S2, source="resume")
+        transcript(projects, "s2", agent("s2", S2 + 5, said("alpha is on agent/abc-101-alpha for ABC-101")))
+        (n,) = pick(run(db, projects), kind="roster")
+        assert (n.mention, n.mention_first) == (set(), {"worktree", "branch", "ticket"})
+
     def test_a_ticket_the_text_does_not_show_is_no_mention(self, db, alpha, beta, projects):
         """MUD-872 Codex run 2: the fourth ticket is "and 1 more" in the text."""
         n = crafted_roster(db, alpha, beta, projects, "ABC-104 is open")

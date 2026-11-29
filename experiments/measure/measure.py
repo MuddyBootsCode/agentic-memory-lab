@@ -107,10 +107,14 @@ characters is never found, and a name the text does not show (a fourth ticket,
 a session past five or one naming nothing) never counts. As first written, any
 name of the notice counts. Under D28 (proposed), names the receiving session
 has from its own work are left out, a value shown cut when the left-out name
-ends with its tail: its own worktree folders, branches and tickets, the
-opened file of a same-file notice, the tickets and files a holders prompt or
-brief named, the branches main, master and HEAD, and a worktree folder named
-like the repo. Only the kinds of name found are recorded, never the names.
+ends with its tail: its own worktree folders, branches and tickets as of the
+notice's time (the folders and tickets of links added by then, the branch it
+started on, and the branch of where it is now only when it has been there
+since then or before), the opened file of a same-file notice, the tickets and
+files a holders prompt or brief named, the branches main, master and HEAD, and
+a worktree folder named like the repo. What the session does after the notice
+never changes its count. Only the kinds of name found are recorded, never the
+names.
 
 Action, from the receiving session's activity records, subagents included
 
@@ -692,12 +696,19 @@ def _is(value: str, name) -> bool:
     return name == value
 
 
-def own_names(st: Store, sid) -> dict:
-    """The receiving session's own worktree folders, branches and tickets, from its session record."""
+def own_names(st: Store, sid, ts) -> dict:
+    """The receiving session's own worktree folders, branches and tickets as
+    of a notice at ``ts``, so what it does later cannot change a past count:
+    the folders and tickets of links added by ``ts``, the branch it started on
+    (``info.branch``, written once), and the branch of where it is now
+    (``info.at``) only when it has been there since ``ts`` or before."""
     info = st.info(sid)
-    return {"worktree": {os.path.basename(key) for _t, key in st.session_links(sid, "worktree")},
-            "branch": {b for b in (info.get("branch"), (info.get("at") or {}).get("branch")) if b},
-            "ticket": {key for _t, key in st.session_links(sid, "ticket")}}
+    at = info.get("at") or {}
+    since = at.get("since")
+    branches = {info.get("branch")} | ({at.get("branch")} if isinstance(since, (int, float)) and since <= ts else set())
+    return {"worktree": {os.path.basename(key) for _t, key in st.session_links(sid, "worktree", ts)},
+            "branch": {b for b in branches if b},
+            "ticket": {key for _t, key in st.session_links(sid, "ticket", ts)}}
 
 
 def mention(n: Notice, text: str, own: dict, repo_name) -> tuple[set, set]:
@@ -730,7 +741,6 @@ def read_windows(st: Store, notices, projects: str) -> None:
                 n.window = "no transcript"
             continue
         records = read_transcript(paths[sid], sid)
-        own = own_names(st, sid)
         for n in group:
             w = window(records, n.ts)
             if w is None:
@@ -738,7 +748,8 @@ def read_windows(st: Store, notices, projects: str) -> None:
                 continue
             n.window, n.records = "read", w
             text = "\n".join(value for r in w for kind, value in r["blocks"] if kind == "text")
-            n.mention, n.mention_first = mention(n, text, own, rules.repo_name(n.repo) if n.repo else None)
+            n.mention, n.mention_first = mention(n, text, own_names(st, sid, n.ts),
+                                                 rules.repo_name(n.repo) if n.repo else None)
 
 
 # ---------------------------------------------------------------- actions, status and reaction
