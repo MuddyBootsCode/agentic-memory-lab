@@ -7,7 +7,8 @@ paths.
 
 A notice is bounded by construction, so it is handed back whole or not at all:
 
-* a value is cleaned and cut to ``MAX_VALUE`` characters;
+* a value is cleaned, and one longer than ``MAX_VALUE`` characters is
+  shortened from the start, so its end is kept;
 * a list inside a line names at most ``LIST_SHOWN`` values, then "and N more";
 * a line is at most ``LINE_MAX`` characters: its values are shortened from the
   start, longest first, until it fits, so a path keeps its file name and a
@@ -37,10 +38,12 @@ CUT = "…"
 
 
 def clean(value) -> str:
-    """One shown value: control characters and line breaks become spaces, runs
-    of spaces collapse, and the result is cut to ``MAX_VALUE`` characters."""
-    text = "".join(ch if ch.isprintable() else " " for ch in str(value))
-    return " ".join(text.split())[:MAX_VALUE]
+    """One shown value: control characters and line breaks become spaces, and
+    runs of spaces collapse. A value longer than ``MAX_VALUE`` is shortened from
+    the start and begins with the cut mark, the same rule as ``_fit``, so a path
+    keeps its file name and a branch its last words."""
+    text = " ".join("".join(ch if ch.isprintable() else " " for ch in str(value)).split())
+    return text if len(text) <= MAX_VALUE else CUT + text[len(text) - MAX_VALUE + 1:]
 
 
 def _ago(minutes) -> str:
