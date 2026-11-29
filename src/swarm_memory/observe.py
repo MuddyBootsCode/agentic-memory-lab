@@ -83,11 +83,15 @@ no repo, worktree, branch, ticket or file is not listed, and a notice with no
 one to list is not delivered. A notice is bounded by construction (``notice``)
 and is handed back whole or not at all: one hook call hands back at most 4,000
 characters, and a notice that does not fit is left out. Each delivered notice
-logs a ``delivered`` event with the moment, the record ids, the dedupe key
-(same-file notices only) and the length of the text. The text itself is not
-stored. A render that fails
-delivers nothing, logs a ``hook_error`` with the exception's type, and keeps
-everything the call observed.
+logs a ``delivered`` event with the moment, the dedupe key (same-file notices
+only), the length of the text, and the records of exactly the sessions its
+text lists: a session's own record when it is on a roster or holds a named
+ticket, its edits of the named files when it matched a file, and the other
+session's edit for a same-file notice. A session the text leaves out, past five
+or naming nothing, is not in it; the ``would_deliver`` row keeps every match.
+The text itself is not stored. A render that fails delivers nothing, logs a
+``hook_error`` with the exception's type, and keeps everything the call
+observed.
 
 Never stored: anything from shell command text, prompt text or tool output.
 The store keeps the repo-relative paths of files that exist, tickets with a
@@ -177,12 +181,14 @@ def _render(call: Call) -> tuple[str | None, list]:
     is left out, and was not delivered. Pure apart from reading the switches."""
     on = store.deliver(call.db) if call.db else frozenset()
     parts, notices = [], []
-    for moment, detail, records, key in call.notices:
+    for moment, detail, per_session, key in call.notices:
         if SWITCH.get(moment) not in on:
             continue
         part = notice.lines(moment, detail)
         if part:
             parts.append(part)
+            # The records of the sessions the text lists, and no others.
+            records = sorted({r for n in notice.listed(moment, detail) if n < len(per_session) for r in per_session[n]})
             notices.append((moment, records, key))
     text, included = notice.assemble(parts)
     return text, [notices[n] for n in included]
@@ -215,7 +221,8 @@ class Call:
         tuid = payload.get("tool_use_id")
         self.tool_use_id = tuid if isinstance(tuid, str) and tuid else None
         self.dedupe = None
-        self.notices: list = []  # (moment, detail, records, dedupe key) of each would_deliver row this call logged
+        # (moment, detail, records per listed session in the detail's order, dedupe key) of each notice this call logged
+        self.notices: list = []
 
 
 def handle(con, payload: dict, ts: float, t0: float, keys=(), db: str = "") -> str | None:
@@ -445,7 +452,7 @@ def _on_session_start(con, call: Call, session, ts: float) -> dict:
             note["more"] = len(others) - len(shown)
         store.log_event(con, "would_deliver", ts, hook=call.hook, session_id=call.sid, moment="session_start",
                         records=[orid for orid, _osid in shown], detail=note)
-        call.notices.append(("session_start", note, [orid for orid, _osid in shown], None))
+        call.notices.append(("session_start", note, [[orid] for orid, _osid in shown], None))
     detail["roster"] = len(others)
     return detail
 
@@ -486,6 +493,7 @@ def _holders(con, call: Call, rid: int, text: str, bases: list, ts: float, momen
     hit_tickets: list[str] = []
     hit_files: list[str] = []
     who: dict[str, set] = {}  # other session -> the tickets that matched it
+    held: dict[str, list] = {}  # other session -> its session record for a ticket, its edits of the files
     for t in tickets:
         rows = con.execute(
             "SELECT r.id, r.session_id, r.ts_end, r.status, r.info FROM link l JOIN record r ON r.id = l.record_id"
@@ -499,6 +507,7 @@ def _holders(con, call: Call, rid: int, text: str, bases: list, ts: float, momen
             shown += [r[0] for r in rows]
             for r in rows:
                 who.setdefault(r[1], set()).add(t)
+                held.setdefault(r[1], []).append(r[0])
     for repo_k, _name, named_in, rel in files:
         # D25: a session in another repo is named only for a ticket, so a file
         # holder must work in this repo or have touched its files, as the roster
@@ -519,13 +528,14 @@ def _holders(con, call: Call, rid: int, text: str, bases: list, ts: float, momen
             latest.setdefault(other, (aid, seen, status, theirs))
         # D24 on each session's latest edit of the file only, as in _same_file. It
         # compares the worktree the named file was found in with that edit's.
-        held = {other: aid for other, (aid, seen, status, theirs) in latest.items()
-                if _counts_as_other(named_in, theirs, seen, status, ts)}
-        if held:
+        editors = {other: aid for other, (aid, seen, status, theirs) in latest.items()
+                   if _counts_as_other(named_in, theirs, seen, status, ts)}
+        if editors:
             hit_files.append(rel)
-            shown += list(held.values())
-            for other in held:
+            shown += list(editors.values())
+            for other, aid in editors.items():
                 who.setdefault(other, set())
+                held.setdefault(other, []).append(aid)
     if shown:
         people = list(who)[:SHOWN_LIMIT]
         note = {"tickets": hit_tickets, "files": hit_files,
@@ -534,7 +544,7 @@ def _holders(con, call: Call, rid: int, text: str, bases: list, ts: float, momen
             note["more"] = len(who) - len(people)
         store.log_event(con, "would_deliver", ts, hook=call.hook, session_id=call.sid, agent_id=call.agent_id,
                         tool=call.tool, moment=moment, records=sorted(set(shown)), detail=note)
-        call.notices.append((moment, note, sorted(set(shown)), None))
+        call.notices.append((moment, note, [sorted(set(held[osid])) for osid in people], None))
     return {"tickets": len(tickets), "files": len(files), "held": len(set(shown))}
 
 
@@ -631,7 +641,7 @@ def _same_file(con, call: Call, desc: dict, ts: float) -> None:
                       "other": _shown(con, other, repo_key, ts)}
             if store.log_event(con, "would_deliver", ts, hook=call.hook, session_id=call.sid, agent_id=call.agent_id,
                                tool=call.tool, moment="same_file", records=[aid], dedupe=key, detail=detail):
-                call.notices.append(("same_file", detail, [aid], key))
+                call.notices.append(("same_file", detail, [[aid]], key))
 
 
 def _on_tool_failure(con, call: Call, session, ts: float) -> dict:

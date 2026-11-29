@@ -112,11 +112,32 @@ def entry(shown: dict) -> str | None:
     return _line([(False, "- ")] + _joined(fields, ", "))
 
 
+def _found(note: dict) -> list[tuple[int, str]]:
+    """``(index in note["sessions"], line)`` for each session that names something."""
+    out = []
+    for n, shown in enumerate(note.get("sessions") or []):
+        line = entry(shown) if isinstance(shown, dict) else None
+        if line:
+            out.append((n, line))
+    return out
+
+
+def listed(moment: str, note: dict) -> list[int]:
+    """The indices, in ``note["sessions"]``, of the sessions the text of this
+    notice lists: the ones that name something, at most ``SESSIONS_SHOWN``.
+    A same-file notice lists its one other session, as index 0."""
+    if moment == "same_file":
+        return [0]
+    if moment in ("session_start", "first_prompt", "brief_file"):
+        return [n for n, _line in _found(note)[:SESSIONS_SHOWN]]
+    return []
+
+
 def _entries(note: dict) -> list[str]:
     """One line per session that names something, at most ``SESSIONS_SHOWN``,
     then "and N more"."""
-    found = [e for e in (entry(s) for s in note.get("sessions") or [] if isinstance(s, dict)) if e]
-    out = found[:SESSIONS_SHOWN]
+    found = _found(note)
+    out = [line for _n, line in found[:SESSIONS_SHOWN]]
     more = int(note.get("more") or 0) + len(found) - len(out)
     if out and more > 0:
         out.append(f"and {more} more")

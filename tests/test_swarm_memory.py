@@ -1056,6 +1056,40 @@ class TestDelivery:
         assert all(key.startswith("delivered|") and wd[key[len("delivered|"):]] == records
                    for _, _, records, key, _ in rows)
 
+    def test_a_delivered_row_names_only_the_sessions_the_text_lists(self, db, repo):
+        """Codex run 2: six ticket holders, five listed and "and 1 more". The
+        would_deliver row keeps all six, the delivered row names the five."""
+        for n in range(6):
+            git("-C", str(repo), "worktree", "add", "-q", "-b", f"agent/abc-101-w{n}", str(wt(repo, f"w{n}")))
+            start(db, f"h{n}", wt(repo, f"w{n}"), T + n)
+        switch_on(db, "holders")
+        start(db, "s2", wt(repo, "b"), T + MIN)
+        text = said(db, "UserPromptSubmit", "s2", wt(repo, "b"), T + 2 * MIN, prompt="Continue ABC-101")
+        assert sum(line.startswith("- ") for line in text.split("\n")) == 5 and text.endswith("\nand 1 more")
+        holders = [session_record(db, f"h{n}")[0] for n in range(6)]
+        (_, _, records, _), = delivered(db, "first_prompt")
+        assert records == sorted(holders)
+        (row,) = sent(db)
+        assert row[1] == "first_prompt" and row[2] == sorted(holders[1:])
+
+    def test_a_delivered_roster_names_only_the_sessions_it_lists(self, db, repo, tmp_path):
+        """Codex run 2: a session that names nothing is not listed, so its
+        record is not in the delivered row. The would_deliver row keeps it."""
+        desk = tmp_path / "desk"
+        desk.mkdir()
+        edit(db, "lead", desk, T, repo / "src" / "app.py", "t1")
+        tool_ok(db, "lead", desk, T + 61 * MIN, "Bash", {"command": "ls"}, "t2")
+        start(db, "s1", wt(repo, "a"), T + 61 * MIN + 1)
+        switch_on(db, "roster")
+        assert said(db, "SessionStart", "s2", wt(repo, "b"), T + 62 * MIN, source="startup") == (
+            HEADER + "\nOther sessions active in this repo in the last 60 minutes:\n"
+            "- worktree a, branch agent/abc-101-a, ticket ABC-101, seen just now")
+        lead, s1 = session_record(db, "lead")[0], session_record(db, "s1")[0]
+        (_, _, records, _), = [d for d in delivered(db, "session_start") if d[0] == "s2"]
+        assert sorted(records) == sorted([lead, s1])
+        (row,) = sent(db)
+        assert row[2] == [s1]
+
     def test_the_hook_prints_the_notice_as_json_and_exits_0(self, db, repo, monkeypatch, capsys):
         a, b = wt(repo, "a"), wt(repo, "b")
         switch_on(db, "roster")
