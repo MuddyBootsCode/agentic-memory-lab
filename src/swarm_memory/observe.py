@@ -64,8 +64,9 @@ and branch when it has worked in one repo.
   working directory holds a brief, however the worker then reads it, or else
   at the first Read of a brief elsewhere.
 * ``same_file``: at a session's first read or edit of a file (D23), another
-  agent's edit of it within 60 minutes, once per session, file and other
-  session. A brief file never gives one: each worker has its own.
+  agent's edit of it within 60 minutes, logged once per session, file and other
+  session, and delivered once (see Delivered). A brief file never gives one:
+  each worker has its own.
 
 A row's detail holds only names the store already keeps: worktree and repo
 folder names, branches, tickets and repo-relative paths.
@@ -80,7 +81,11 @@ applies at once. For the rows a call logged whose switch is on, ``notice``
 renders the text from the row's detail, and the hook returns it as additional
 context at SessionStart, UserPromptSubmit or PostToolUse. A session that names
 no repo, worktree, branch, ticket or file is not listed, and a notice with no
-one to list is not delivered. A notice is bounded by construction (``notice``)
+one to list is not delivered. A same-file notice that was logged and not
+delivered (its render failed, it did not fit, or its switch was off) is
+offered again at the next read or edit of the file, once D24 still holds,
+until it is delivered once. The roster and holders notices keep their moments
+and are not offered again. A notice is bounded by construction (``notice``)
 and is handed back whole or not at all: one hook call hands back at most 4,000
 characters, and a notice that does not fit is left out. Each delivered notice
 logs a ``delivered`` event with the moment, the dedupe key (same-file notices
@@ -179,7 +184,7 @@ def _render(call: Call) -> tuple[str | None, list]:
     """The text of the notices this call logged whose switch is on, and the
     notices that text holds. Each is whole: one that did not fit in the total
     is left out, and was not delivered. Pure apart from reading the switches."""
-    on = store.deliver(call.db) if call.db else frozenset()
+    on = call.switches()
     parts, notices = [], []
     for moment, detail, per_session, key in call.notices:
         if SWITCH.get(moment) not in on:
@@ -223,6 +228,13 @@ class Call:
         self.dedupe = None
         # (moment, detail, records per listed session in the detail's order, dedupe key) of each notice this call logged
         self.notices: list = []
+        self._switches: frozenset | None = None
+
+    def switches(self) -> frozenset:
+        """The notice switches (MUD-865 D26), read once per call and only when needed."""
+        if self._switches is None:
+            self._switches = store.deliver(self.db) if self.db else frozenset()
+        return self._switches
 
 
 def handle(con, payload: dict, ts: float, t0: float, keys=(), db: str = "") -> str | None:
@@ -613,9 +625,15 @@ def _on_tool_success(con, call: Call, session, ts: float) -> dict:
 
 def _same_file(con, call: Call, desc: dict, ts: float) -> None:
     """Moment 3 (D23): at a session's first read or edit of a file, another
-    agent's edit of it in the last 60 minutes, once per session, file and other
-    session. Who counts as another agent is D24. A brief file never gives one:
-    each worker has its own, and a file key leaves out the checkout."""
+    agent's edit of it in the last 60 minutes, logged once per session, file and
+    other session. Who counts as another agent is D24. A brief file never gives
+    one: each worker has its own, and a file key leaves out the checkout.
+
+    Logged once and delivered once are apart. A logged pair stays pending until
+    a ``delivered`` row with its key exists, so at a later read or edit of the
+    file a pending pair whose switch is on is checked against D24 again, rebuilt
+    and offered again. While the switch is off a logged pair is skipped before
+    any further lookup."""
     for repo_key, name, mine, rel in desc["files"]:
         if os.path.basename(rel) in BRIEF_FILES:
             continue
@@ -631,17 +649,23 @@ def _same_file(con, call: Call, desc: dict, ts: float) -> None:
             latest.setdefault(other, (aid, ats, theirs))
         for other, (aid, ats, theirs) in latest.items():
             key = f"same_file|{call.sid}|{fk}|{other}"
-            if con.execute("SELECT 1 FROM event WHERE dedupe = ?", (key,)).fetchone():
+            logged = con.execute("SELECT 1 FROM event WHERE dedupe = ?", (key,)).fetchone()
+            # Logged once and delivered once are apart: a logged pair is pending
+            # until it was delivered. While its switch is off it costs nothing more.
+            if logged and ("same_file" not in call.switches()
+                           or con.execute("SELECT 1 FROM event WHERE dedupe = ?", (f"delivered|{key}",)).fetchone()):
                 continue
+            # D24 again on a retry: the other session may no longer count.
             facts = _session_facts(con, other)
             seen, status = (facts[1], facts[2]) if facts else (None, None)
             if not _counts_as_other(mine, theirs, seen, status, ts):
                 continue
             detail = {"repo": name, "file": rel, "age_s": round(ts - ats), "at": desc["action"],
                       "other": _shown(con, other, repo_key, ts)}
-            if store.log_event(con, "would_deliver", ts, hook=call.hook, session_id=call.sid, agent_id=call.agent_id,
-                               tool=call.tool, moment="same_file", records=[aid], dedupe=key, detail=detail):
-                call.notices.append(("same_file", detail, [[aid]], key))
+            if not logged:
+                store.log_event(con, "would_deliver", ts, hook=call.hook, session_id=call.sid, agent_id=call.agent_id,
+                                tool=call.tool, moment="same_file", records=[aid], dedupe=key, detail=detail)
+            call.notices.append(("same_file", detail, [[aid]], key))
 
 
 def _on_tool_failure(con, call: Call, session, ts: float) -> dict:

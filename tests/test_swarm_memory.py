@@ -1056,6 +1056,66 @@ class TestDelivery:
         assert all(key.startswith("delivered|") and wd[key[len("delivered|"):]] == records
                    for _, _, records, key, _ in rows)
 
+    SAME = (HEADER + "\nsrc/app.py was edited 3 min ago by another session in worktree a"
+            " (branch agent/abc-101-a, ticket ABC-101).")
+
+    def test_a_same_file_notice_that_failed_to_render_is_delivered_at_the_next_read(self, db, repo, monkeypatch):
+        """Codex run 2: logged once and delivered once are kept apart, so a
+        render that fails does not use the notice up."""
+        a, b = wt(repo, "a"), wt(repo, "b")
+        switch_on(db, "same_file")
+        edit(db, "s1", a, T, a / "src" / "app.py", "t1")
+        real, failed = notice.lines, []
+
+        def once(*args, **kwargs):
+            if not failed:
+                failed.append(1)
+                raise RuntimeError("render failed once")
+            return real(*args, **kwargs)
+        monkeypatch.setattr(observe.notice, "lines", once)
+        read = {"tool_name": "Read", "tool_input": {"file_path": str(b / "src" / "app.py")}, "tool_response": {}}
+        assert said(db, "PostToolUse", "s2", b, T + 2 * MIN, tool_use_id="t2", **read) is None
+        assert said(db, "PostToolUse", "s2", b, T + 3 * MIN, tool_use_id="t3", **read) == self.SAME
+        assert said(db, "PostToolUse", "s2", b, T + 4 * MIN, tool_use_id="t4", **read) is None
+        assert [m for _, m, _, _, _ in sent(db)] == ["same_file"] and len(delivered(db, "same_file")) == 1
+
+    def test_a_pair_logged_while_the_switch_was_off_is_delivered_once_it_is_on(self, db, repo):
+        a, b = wt(repo, "a"), wt(repo, "b")
+        edit(db, "s1", a, T, a / "src" / "app.py", "t1")
+        read = {"tool_name": "Read", "tool_input": {"file_path": str(b / "src" / "app.py")}, "tool_response": {}}
+        assert said(db, "PostToolUse", "s2", b, T + 2 * MIN, tool_use_id="t2", **read) is None
+        switch_on(db, "same_file")
+        assert said(db, "PostToolUse", "s2", b, T + 3 * MIN, tool_use_id="t3", **read) == self.SAME
+        assert said(db, "PostToolUse", "s2", b, T + 4 * MIN, tool_use_id="t4", **read) is None
+        assert len(delivered(db, "same_file")) == 1 and len(sent(db)) == 1
+
+    def test_with_the_switch_off_a_logged_pair_costs_no_more_lookups(self, db, repo, monkeypatch):
+        """Three reads with the switch off: one would_deliver row, nothing
+        delivered, and after the first read the other session is not looked
+        up again."""
+        a, b = wt(repo, "a"), wt(repo, "b")
+        edit(db, "s1", a, T, a / "src" / "app.py", "t1")
+        read = {"tool_name": "Read", "tool_input": {"file_path": str(b / "src" / "app.py")}, "tool_response": {}}
+        said(db, "PostToolUse", "s2", b, T + 2 * MIN, tool_use_id="t2", **read)
+        looked, real = [], observe._shown
+        monkeypatch.setattr(observe, "_shown", lambda *args, **kwargs: looked.append(1) or real(*args, **kwargs))
+        for n in (3, 4):
+            assert said(db, "PostToolUse", "s2", b, T + n * MIN, tool_use_id=f"t{n}", **read) is None
+        assert len(delivered(db, "same_file")) == 1 and sent(db) == [] and looked == []
+
+    def test_a_pending_pair_whose_session_no_longer_counts_is_not_delivered(self, db, repo):
+        """D24 runs again when a pending notice is retried: the other session
+        ended in this worktree before the notice was delivered."""
+        a = wt(repo, "a")
+        edit(db, "s1", a, T, a / "src" / "app.py", "t1")
+        read = {"tool_name": "Read", "tool_input": {"file_path": str(a / "src" / "app.py")}, "tool_response": {}}
+        said(db, "PostToolUse", "s2", a, T + MIN, tool_use_id="t2", **read)
+        assert len(delivered(db, "same_file")) == 1
+        fire(db, "SessionEnd", "s1", a, T + 2 * MIN, reason="other")
+        switch_on(db, "same_file")
+        assert said(db, "PostToolUse", "s2", a, T + 3 * MIN, tool_use_id="t3", **read) is None
+        assert sent(db) == []
+
     def test_a_delivered_row_names_only_the_sessions_the_text_lists(self, db, repo):
         """Codex run 2: six ticket holders, five listed and "and 1 more". The
         would_deliver row keeps all six, the delivered row names the five."""
