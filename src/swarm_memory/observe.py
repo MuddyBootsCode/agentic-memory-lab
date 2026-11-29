@@ -24,18 +24,34 @@ Records
 
 Would deliver (one ``event`` row each, naming the records it would have shown)
 
-* ``session_start``: other sessions seen in the last 60 minutes and not ended
-  that run in this repo or touched its files. Logged again after resume and
-  compaction, when the context is new.
-* ``first_prompt``: at a session's first prompt, other sessions seen in the last
+Only another agent is named (MUD-865 D24): a session working in another
+worktree, or one in the same worktree that is not ended and was seen in the
+last 5 minutes. A session that finished earlier in the same checkout is the
+same line of work. For a file, the worktree compared is the one its edit was
+made in. Each row's detail lists at most five sessions, then a count of the
+rest, and shows of each (D25) the folder of the worktree it last worked in,
+minutes since it was last seen, and up to three files it edited in this repo
+in the last 60 minutes. Its branch and tickets are shown only when it has
+worked in this repo and no other. A session in another repo is named only for
+a ticket the text names, and shows only that ticket, plus its repo and branch
+when it has worked in one repo.
+
+* ``session_start``: other agents seen in the last 60 minutes that run in this
+  repo or touched its files. Logged again after resume and compaction, when
+  the context is new.
+* ``first_prompt``: at a session's first prompt, other agents seen in the last
   60 minutes that hold a ticket the prompt names, or have edited a file it names.
 * ``brief_file``: the same lookup over a swarm brief file (``SWARM_BRIEF.md``,
   ``EPIC_BRIEF.md``), because a swarm worker's prompt only tells it to read
   that file. It runs once per session: at the first prompt when the session's
   working directory holds a brief, however the worker then reads it, or else
   at the first Read of a brief elsewhere.
-* ``same_file_edit``: after an edit, another session's edit of the same file
-  within 60 minutes, once per session, file and other session.
+* ``same_file``: at a session's first read or edit of a file (D23), another
+  agent's edit of it within 60 minutes, once per session, file and other
+  session.
+
+A row's detail holds only names the store already keeps: worktree and repo
+folder names, branches, tickets and repo-relative paths.
 
 Never stored: anything from shell command text, prompt text or tool output.
 The store keeps the repo-relative paths of files that exist, tickets with a

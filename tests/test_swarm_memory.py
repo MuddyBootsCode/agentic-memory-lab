@@ -12,6 +12,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -623,11 +624,21 @@ class TestWouldDeliver:
 
 class TestSafety:
     def test_the_hook_prints_nothing_and_exits_0(self, db, repo, monkeypatch, capsys):
-        payload = {"hook_event_name": "SessionStart", "session_id": "s1", "cwd": str(repo), "source": "startup"}
-        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
-        assert hook_entry.main(["--db", db]) == 0
+        """Nothing is delivered yet, even when each of the three lookups logs
+        a row. The entry point reads the real clock, so the setup does too."""
+        a, b = wt(repo, "a"), wt(repo, "b")
+        edit(db, "s1", a, time.time() - 2 * MIN, a / "src" / "app.py", "t1")
+        payloads = [
+            {"hook_event_name": "SessionStart", "session_id": "s2", "cwd": str(b), "source": "startup"},
+            {"hook_event_name": "UserPromptSubmit", "session_id": "s2", "cwd": str(b), "prompt": "Pick up ABC-101"},
+            {"hook_event_name": "PostToolUse", "session_id": "s2", "cwd": str(b), "tool_name": "Read",
+             "tool_input": {"file_path": str(b / "src" / "app.py")}, "tool_use_id": "t2", "tool_response": {}},
+        ]
+        for payload in payloads:
+            monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+            assert hook_entry.main(["--db", db]) == 0
         assert capsys.readouterr().out == ""
-        assert q(db, "SELECT count(*) FROM record WHERE kind = 'session'") == [(1,)]
+        assert [m for _, m, _, _ in delivered(db)] == ["session_start", "first_prompt", "same_file"]
 
     def test_the_hook_script_runs_isolated_and_silent(self, db, repo):
         script = os.path.join(os.path.dirname(os.path.dirname(__file__)), "src", "swarm_memory", "hook.py")
