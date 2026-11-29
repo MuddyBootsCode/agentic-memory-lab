@@ -512,6 +512,37 @@ class TestWindowAndMention:
         (n,) = pick(run(db, projects), kind="roster")
         assert (n.mention, n.mention_first) == ({"ticket"}, {"ticket"})
 
+    def test_a_branch_the_session_switches_to_in_its_checkout_after_the_notice_still_counts(self, db, alpha, beta,
+                                                                                             projects):
+        """MUD-872 Codex run 4: info.at.since stays when a session switches
+        branch in its checkout, so where it is now says nothing of its branch
+        at the notice. Its own transcript records do."""
+        roster_for_s2(db, alpha, beta)
+        git("-C", str(alpha), "checkout", "-q", "-b", "agent/abc-103-gamma")
+        git("-C", str(beta), "checkout", "-q", "agent/abc-101-alpha")
+        tool(db, "s2", beta, S2 + 6 * MIN, "Bash", {"command": "ls"}, "t9")
+        transcript(projects, "s2", human("s2", S2 + 1, "go", gitBranch="agent/abc-102-beta"),
+                   agent("s2", S2 + 5, said("agent/abc-101-alpha is the one"), gitBranch="agent/abc-102-beta"))
+        (n,) = pick(run(db, projects), kind="roster")
+        assert (n.mention, n.mention_first) == ({"branch"}, {"branch"})
+
+    def test_the_branch_the_session_was_on_at_the_notice_stays_its_own_after_it_moves_on(self, db, alpha, beta,
+                                                                                           repo, projects):
+        """s2 started in alpha, got the notice in beta on beta's branch, named
+        that branch and later moved to a third worktree. beta's branch was its
+        own at the notice, so it is left out under D28."""
+        gamma = repo / ".worktrees" / "gamma"
+        git("-C", str(repo), "worktree", "add", "-q", "-b", "agent/abc-104-gamma", str(gamma))
+        start(db, "s1", beta, T)
+        edit(db, "s1", beta, T + MIN, beta / "src" / "app.py", "t1")
+        start(db, "s2", alpha, T + 2 * MIN)
+        hook(db, "SessionStart", "s2", beta, S2, source="compact")
+        tool(db, "s2", gamma, S2 + 6 * MIN, "Bash", {"command": "ls"}, "t9")
+        transcript(projects, "s2", human("s2", S2 + 1, "go", gitBranch="agent/abc-102-beta"),
+                   agent("s2", S2 + 5, said("agent/abc-102-beta is busy"), gitBranch="agent/abc-102-beta"))
+        (n,) = pick(run(db, projects), kind="roster", ts=S2)
+        assert (n.mention, n.mention_first) == (set(), {"branch"})
+
     def test_a_name_the_session_had_before_the_notice_is_still_left_out(self, db, alpha, beta, projects):
         """s2 worked from alpha before it resumed in beta, so alpha, its branch
         and its ticket are s2's own for the roster at the resume."""

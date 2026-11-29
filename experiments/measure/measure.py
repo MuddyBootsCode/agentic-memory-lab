@@ -110,12 +110,13 @@ name of the notice counts. Under D28 (proposed), names the receiving session
 has from its own work are left out, a value shown cut when the left-out name
 ends with its tail: its own worktree folders, branches and tickets as of the
 notice's time (the folders and tickets of links added by then, the branch it
-started on, and the branch of where it is now only when it has been there
-since then or before), the opened file of a same-file notice, the tickets and
-files a holders prompt or brief named, the branches main, master and HEAD, and
-a worktree folder named like the repo. What the session does after the notice
-never changes its count. Only the kinds of name found are recorded, never the
-names.
+started on, and its branch then by its own transcript: the ``gitBranch`` of
+its latest record at or before T, or with none of its first record after;
+``HEAD`` or no value is no branch), the opened file of a same-file notice, the
+tickets and files a holders prompt or brief named, the branches main, master
+and HEAD, and a worktree folder named like the repo. What the session does
+after the notice never changes its count. Only the kinds of name found are
+recorded, never the names.
 
 Action, from the receiving session's activity records, subagents included
 
@@ -658,7 +659,7 @@ def read_transcript(paths, sid) -> list:
                             blocks.append(("text", b["text"]))
                         elif isinstance(b, dict) and b.get("type") == "tool_use":
                             blocks.append(("tool", b.get("name") or "tool"))
-                out.append({"ts": ts, "type": rec["type"],
+                out.append({"ts": ts, "type": rec["type"], "branch": rec.get("gitBranch"),
                             "human": replay.human_prompt(rec) if rec["type"] == "user" else None, "blocks": blocks})
     out.sort(key=lambda r: r["ts"])
     return out
@@ -701,16 +702,25 @@ def _is(value: str, name) -> bool:
     return name == value
 
 
-def own_names(st: Store, sid, ts) -> dict:
+def branch_at(records, ts) -> str | None:
+    """A session's branch at ``ts`` from its own transcript records, which
+    carry ``gitBranch``: that of its latest record at or before ``ts``, or,
+    with none, of its first record after. ``HEAD`` or no value is no branch.
+    The store keeps no branch history: ``info.at`` is where it is now."""
+    if not records:
+        return None
+    n = bisect.bisect_right([r["ts"] for r in records], ts)
+    branch = records[n - 1 if n else 0].get("branch")
+    return branch if isinstance(branch, str) and branch and branch != "HEAD" else None
+
+
+def own_names(st: Store, sid, ts, records=()) -> dict:
     """The receiving session's own worktree folders, branches and tickets as
     of a notice at ``ts``, so what it does later cannot change a past count:
     the folders and tickets of links added by ``ts``, the branch it started on
-    (``info.branch``, written once), and the branch of where it is now
-    (``info.at``) only when it has been there since ``ts`` or before."""
-    info = st.info(sid)
-    at = info.get("at") or {}
-    since = at.get("since")
-    branches = {info.get("branch")} | ({at.get("branch")} if isinstance(since, (int, float)) and since <= ts else set())
+    (``info.branch``, written once), and its branch at ``ts`` from its own
+    transcript ``records``."""
+    branches = {st.info(sid).get("branch"), branch_at(records, ts)}
     return {"worktree": {os.path.basename(key) for _t, key in st.session_links(sid, "worktree", ts)},
             "branch": {b for b in branches if b},
             "ticket": {key for _t, key in st.session_links(sid, "ticket", ts)}}
@@ -753,7 +763,7 @@ def read_windows(st: Store, notices, projects: str) -> None:
                 continue
             n.window, n.records = "read", w
             text = "\n".join(value for r in w for kind, value in r["blocks"] if kind == "text")
-            n.mention, n.mention_first = mention(n, text, own_names(st, sid, n.ts),
+            n.mention, n.mention_first = mention(n, text, own_names(st, sid, n.ts, records),
                                                  rules.repo_name(n.repo) if n.repo else None)
 
 
