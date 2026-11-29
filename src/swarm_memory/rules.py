@@ -33,6 +33,11 @@ MAX_TOKENS = 400
 # ---------------------------------------------------------------- repos
 
 
+def repo_name(repo_key: str) -> str:
+    """The folder that holds the repo: the parent of ``.git``, or a bare repo's own folder."""
+    return os.path.basename(os.path.dirname(repo_key)) if os.path.basename(repo_key) == ".git" else os.path.basename(repo_key)
+
+
 @functools.lru_cache(maxsize=512)
 def locate(path: str):
     """``(repo_key, repo_name, checkout_root, git_dir)`` for an absolute path
@@ -80,7 +85,7 @@ def locate(path: str):
     else:
         return None
     key = os.path.realpath(common)
-    name = os.path.basename(os.path.dirname(key)) if os.path.basename(key) == ".git" else os.path.basename(key)
+    name = repo_name(key)
     return key, name, d, gitdir
 
 

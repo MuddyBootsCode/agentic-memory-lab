@@ -12,6 +12,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -256,8 +257,10 @@ class TestSession:
     def test_session_start_records_repo_worktree_branch_and_ticket(self, db, repo):
         start(db, "s1", wt(repo, "a"), T)
         rid, info, status = session_record(db, "s1")
-        assert json.loads(info) == {"branch": "agent/abc-101-a", "ticket_from": "branch"} and status == "active"
+        assert json.loads(info) == {"branch": "agent/abc-101-a", "ticket_from": "branch", "at": {
+            "worktree": os.path.realpath(wt(repo, "a")), "branch": "agent/abc-101-a", "since": T}} and status == "active"
         assert links(db, rid, "ticket") == ["ABC-101"]
+        assert links(db, rid, "ticket_in") == [os.path.realpath(repo / ".git") + "::ABC-101"]
         assert links(db, rid, "repo") == [os.path.realpath(repo / ".git")]
         assert links(db, rid, "worktree") == [os.path.realpath(wt(repo, "a"))]
 
@@ -360,7 +363,96 @@ class TestWouldDeliver:
         start(db, "s2", wt(repo, "b"), T + 10 * MIN)
         (sid, _, records, detail), = delivered(db, "session_start")
         assert sid == "s2" and records == [session_record(db, "s1")[0]]
-        assert detail == {"source": "startup", "repo": "proj"}
+        assert detail == {"source": "startup", "repo": "proj", "sessions": [
+            {"worktree": "a", "seen_min": 10, "branch": "agent/abc-101-a", "tickets": ["ABC-101"]}]}
+
+    def test_a_finished_session_in_the_same_checkout_is_not_on_the_roster(self, db, repo):
+        """D24, from the live log: a follow-on session in one checkout is the
+        same line of work as the quiet session before it."""
+        a = wt(repo, "a")
+        start(db, "s1", a, T)
+        start(db, "s2", a, T + 13 * MIN)
+        assert delivered(db, "session_start") == []
+
+    def test_a_session_at_work_in_the_same_checkout_is_on_the_roster(self, db, repo):
+        """D24: the same worktree counts while the other session was seen in the last five minutes."""
+        a = wt(repo, "a")
+        start(db, "s1", a, T)
+        start(db, "s2", a, T + 4 * MIN)
+        assert [d[0] for d in delivered(db, "session_start")] == ["s2"]
+
+    def test_a_roster_lists_five_sessions_and_counts_the_rest(self, db, repo):
+        """D25: most recently seen first, five at most."""
+        a = wt(repo, "a")
+        for n in range(7):
+            start(db, f"s{n}", a, T + n)
+        start(db, "new", wt(repo, "b"), T + MIN)
+        (_, _, records, detail), = [d for d in delivered(db, "session_start") if d[0] == "new"]
+        assert records == [session_record(db, f"s{n}")[0] for n in (6, 5, 4, 3, 2)]
+        assert len(detail["sessions"]) == 5 and detail["more"] == 2
+
+    def test_quiet_sessions_in_this_checkout_do_not_crowd_out_one_in_another(self, db, repo):
+        """Codex run 3: the roster took 20 candidates before the other-agent test,
+        so 21 quiet sessions here hid one session in another worktree."""
+        a = wt(repo, "a")
+        start(db, "elsewhere", wt(repo, "b"), T - MIN)
+        for n in range(21):
+            start(db, f"s{n}", a, T + n)
+        start(db, "new", a, T + 7 * MIN)
+        assert [d[3] for d in delivered(db, "session_start") if d[0] == "new"] == [
+            {"source": "startup", "repo": "proj", "sessions": [
+                {"worktree": "b", "seen_min": 8, "branch": "agent/abc-102-b", "tickets": ["ABC-102"]}]}]
+
+    def test_a_listed_session_shows_its_worktree_branch_ticket_and_last_three_edited_files(self, db, repo):
+        a = wt(repo, "a")
+        (a / "notes.md").write_text("n\n")
+        for n, name in enumerate(["README.md", "src/app.py", "scripts/run.sh", "notes.md", "src/app.py"]):
+            edit(db, "s1", a, T + n * MIN, a / name, f"t{n}")
+        start(db, "s2", wt(repo, "b"), T + 10 * MIN)
+        (_, _, _, detail), = delivered(db, "session_start")
+        assert detail["sessions"] == [{"worktree": "a", "seen_min": 6, "branch": "agent/abc-101-a",
+                                       "tickets": ["ABC-101"], "files": ["src/app.py", "notes.md", "scripts/run.sh"]}]
+
+    def test_a_session_that_only_touched_this_repo_from_outside_shows_no_ticket_or_branch(self, db, repo, tmp_path):
+        """D25: a lead working from outside the repo may hold another project's ticket."""
+        desk = tmp_path / "desk"
+        desk.mkdir()
+        start(db, "lead", desk, T)
+        fire(db, "UserPromptSubmit", "lead", desk, T + 1, prompt="Plan ABC-900 for the other project")
+        edit(db, "lead", desk, T + MIN, repo / "src" / "app.py", "t1")
+        start(db, "s2", wt(repo, "b"), T + 2 * MIN)
+        (_, _, _, detail), = delivered(db, "session_start")
+        assert detail["sessions"] == [{"worktree": "proj", "seen_min": 1, "files": ["src/app.py"]}]
+
+    def test_a_ticket_from_before_a_session_entered_this_repo_is_not_shown_on_its_roster(self, db, repo, tmp_path):
+        """Codex run 4: a lead prompted in a folder above its repos kept that
+        ticket when it entered one, and the roster showed it there (D25)."""
+        desk = tmp_path / "desk"
+        desk.mkdir()
+        start(db, "lead", desk, T)
+        fire(db, "UserPromptSubmit", "lead", desk, T + 1, prompt="Plan ABC-900 for the other project")
+        tool_ok(db, "lead", wt(repo, "a"), T + MIN, "Bash", {"command": "ls"}, "t1")
+        start(db, "s2", wt(repo, "b"), T + 2 * MIN)
+        assert [d[3]["sessions"] for d in delivered(db, "session_start")] == [[
+            {"worktree": "a", "seen_min": 1, "branch": "agent/abc-101-a", "tickets": ["ABC-101"]}]]
+
+    def test_a_ticket_a_prompt_gave_in_this_repo_is_shown_on_its_roster(self, db, repo):
+        """A ticket from a prompt or a brief belongs to the repo the cwd was in."""
+        start(db, "s1", repo, T)
+        fire(db, "UserPromptSubmit", "s1", repo, T + 1, prompt="Work on ABC-77")
+        start(db, "s2", wt(repo, "b"), T + 2 * MIN)
+        assert [d[3]["sessions"] for d in delivered(db, "session_start")] == [[
+            {"worktree": "proj", "seen_min": 1, "branch": "main", "tickets": ["ABC-77"]}]]
+
+    def test_a_session_that_worked_in_two_repos_shows_no_ticket_or_branch(self, db, repo, tmp_path):
+        """D25: its branch and ticket may belong to the other repo."""
+        other = tmp_path / "other"
+        git("init", "-q", "-b", "abc-555-elsewhere", str(other))
+        start(db, "mover", other, T)
+        tool_ok(db, "mover", wt(repo, "a"), T + MIN, "Bash", {"command": "ls"}, "t1")
+        start(db, "s2", wt(repo, "b"), T + 2 * MIN)
+        (_, _, _, detail), = delivered(db, "session_start")
+        assert detail["sessions"] == [{"worktree": "a", "seen_min": 1}]
 
     def test_session_start_skips_idle_ended_and_other_repo_sessions(self, db, repo, tmp_path):
         other = tmp_path / "other"
@@ -378,6 +470,112 @@ class TestWouldDeliver:
         start(db, "s2", wt(repo, "b"), T + 2 * MIN, source="compact")
         assert [d[3]["source"] for d in delivered(db, "session_start")] == ["startup", "compact"]
 
+    def test_a_session_that_moved_to_another_checkout_is_listed_where_it_is_now(self, db, repo):
+        """Codex run 1: the latest file activity outranked a later move of the
+        session's working directory, so a session that left a checkout looked
+        like quiet work in it."""
+        a, b = wt(repo, "a"), wt(repo, "b")
+        tool_ok(db, "s1", a, T, "Read", {"file_path": str(a / "src" / "app.py")}, "t1")
+        tool_ok(db, "s1", b, T + MIN, "Bash", {"command": "ls"}, "t2")
+        start(db, "s2", a, T + 8 * MIN)
+        assert [d[3]["sessions"] for d in delivered(db, "session_start")] == [[
+            {"worktree": "b", "seen_min": 7, "branch": "agent/abc-102-b", "tickets": ["ABC-101", "ABC-102"]}]]
+
+    def test_a_session_back_in_a_checkout_it_left_is_listed_there(self, db, repo):
+        """A link keeps the time it was first made, so the latest worktree link
+        placed a session that came back to a checkout in the one it had left."""
+        a, b = wt(repo, "a"), wt(repo, "b")
+        for n, cwd in enumerate((a, b, a)):
+            tool_ok(db, "s1", cwd, T + n * MIN, "Bash", {"command": "ls"}, f"t{n}")
+        start(db, "s2", b, T + 10 * MIN)
+        assert [d[3]["sessions"] for d in delivered(db, "session_start")] == [[
+            {"worktree": "a", "seen_min": 8, "branch": "agent/abc-101-a", "tickets": ["ABC-101", "ABC-102"]}]]
+
+    def test_a_branch_switch_inside_one_checkout_shows_the_new_branch_and_its_ticket(self, db, repo):
+        """Codex run 1: the branch was read once, when the session record was made."""
+        a = wt(repo, "a")
+        start(db, "s1", a, T)
+        git("-C", str(a), "checkout", "-q", "-b", "agent/abc-103-c")
+        tool_ok(db, "s1", a, T + MIN, "Bash", {"command": "ls"}, "t1")
+        start(db, "s2", wt(repo, "b"), T + 2 * MIN)
+        assert [d[3]["sessions"] for d in delivered(db, "session_start")] == [[
+            {"worktree": "a", "seen_min": 1, "branch": "agent/abc-103-c", "tickets": ["ABC-101", "ABC-103"]}]]
+
+    def test_a_session_that_left_the_repo_is_listed_where_it_last_worked_without_a_branch(self, db, repo, tmp_path):
+        """With its cwd outside any repo, a session is where its latest file work
+        was, and the branch of that checkout is not known."""
+        a, desk = wt(repo, "a"), tmp_path / "desk"
+        desk.mkdir()
+        edit(db, "s1", a, T, a / "src" / "app.py", "t1")
+        tool_ok(db, "s1", desk, T + MIN, "Bash", {"command": "ls"}, "t2")
+        start(db, "s2", wt(repo, "b"), T + 2 * MIN)
+        assert [d[3]["sessions"] for d in delivered(db, "session_start")] == [[
+            {"worktree": "a", "seen_min": 1, "tickets": ["ABC-101"], "files": ["src/app.py"]}]]
+
+    def test_a_session_whose_cwd_stays_put_is_placed_where_it_edits(self, db, repo):
+        """From the live log: 6 of 69 sessions with a cwd in a repo worked by path
+        in a checkout their cwd was never in. An edit made since its cwd got to a
+        checkout places a session where the edit was (D24), so a quiet one that
+        edited this checkout from another is the same line of work, and its
+        cwd's branch is not shown."""
+        a = wt(repo, "a")
+        start(db, "s1", repo, T)
+        edit(db, "s1", repo, T + MIN, a / "src" / "app.py", "t1")
+        start(db, "s2", wt(repo, "b"), T + 2 * MIN)
+        assert [d[3]["sessions"] for d in delivered(db, "session_start")] == [[
+            {"worktree": "a", "seen_min": 1, "files": ["src/app.py"]}]]
+        fire(db, "SessionEnd", "s2", wt(repo, "b"), T + 3 * MIN, reason="other")
+        start(db, "s3", a, T + 13 * MIN)
+        assert [d[0] for d in delivered(db, "session_start")] == ["s2"]
+
+    def test_the_session_the_roster_is_for_is_placed_by_the_same_rule(self, db, repo):
+        """Codex run 3: other sessions were placed by their latest edit, the
+        calling session by its cwd alone. s1 works in b by path from a."""
+        a, b = wt(repo, "a"), wt(repo, "b")
+        start(db, "s1", a, T)
+        edit(db, "s1", a, T + MIN, b / "src" / "app.py", "t1")
+        start(db, "p-a", a, T + 2 * MIN)
+        start(db, "p-b", b, T + 2 * MIN)
+        start(db, "s1", a, T + 10 * MIN, source="compact")
+        assert [d[3]["sessions"] for d in delivered(db, "session_start") if d[0] == "s1"] == [[
+            {"worktree": "a", "seen_min": 8, "branch": "agent/abc-101-a", "tickets": ["ABC-101"]}]]
+
+    def test_a_lead_writing_briefs_from_the_main_checkout_is_placed_there(self, db, repo):
+        """A brief written into a worktree hands out work, it is not work there,
+        so it does not place its writer: the exclusion _same_file makes too."""
+        a, b = wt(repo, "a"), wt(repo, "b")
+        for w in (a, b):
+            (w / "SWARM_BRIEF.md").write_text("Brief.\n")
+        start(db, "lead", repo, T)
+        for n, w in enumerate((a, b), 1):
+            tool_ok(db, "lead", repo, T + n * MIN, "Write", {"file_path": str(w / "SWARM_BRIEF.md"), "content": "x"},
+                    f"t{n}")
+        start(db, "worker", b, T + 10 * MIN)
+        assert [d[3]["sessions"] for d in delivered(db, "session_start") if d[0] == "worker"] == [[
+            {"worktree": "proj", "seen_min": 8, "branch": "main"}]]
+
+    def test_a_lead_outside_any_repo_is_placed_by_its_code_work_not_its_brief(self, db, repo, tmp_path):
+        """Codex run 6: with the cwd outside every repo, the latest file activity
+        places a session, and a brief it wrote counted as that activity."""
+        a, b, desk = wt(repo, "a"), wt(repo, "b"), tmp_path / "desk"
+        desk.mkdir()
+        (b / "SWARM_BRIEF.md").write_text("Brief.\n")
+        edit(db, "lead", desk, T, a / "src" / "app.py", "t1")
+        tool_ok(db, "lead", desk, T + MIN, "Write", {"file_path": str(b / "SWARM_BRIEF.md"), "content": "x"}, "t2")
+        start(db, "worker", b, T + 8 * MIN)
+        assert [d[3]["sessions"] for d in delivered(db, "session_start") if d[0] == "worker"] == [[
+            {"worktree": "a", "seen_min": 7, "files": ["src/app.py"]}]]
+
+    def test_a_read_in_another_checkout_does_not_move_a_session_from_its_cwd(self, db, repo):
+        """Reading a file elsewhere is not working there. Shell calls leave no
+        activity, so a read would keep a session placed away from its cwd."""
+        a, b = wt(repo, "a"), wt(repo, "b")
+        start(db, "s1", a, T)
+        tool_ok(db, "s1", a, T + MIN, "Read", {"file_path": str(b / "src" / "app.py")}, "t1")
+        start(db, "s2", b, T + 2 * MIN)
+        assert [d[3]["sessions"] for d in delivered(db, "session_start")] == [[
+            {"worktree": "a", "seen_min": 1, "branch": "agent/abc-101-a", "tickets": ["ABC-101"]}]]
+
     def test_the_first_prompt_names_who_holds_its_ticket_or_has_edited_its_files(self, db, repo):
         a = wt(repo, "a")
         start(db, "s1", a, T)
@@ -388,7 +586,9 @@ class TestWouldDeliver:
         (sid, _, records, detail), = delivered(db, "first_prompt")
         activity = q(db, "SELECT id FROM record WHERE kind = 'activity'")[0][0]
         assert sid == "s2" and records == sorted([session_record(db, "s1")[0], activity])
-        assert detail == {"tickets": ["ABC-101"], "files": ["src/app.py"]}
+        assert detail == {"tickets": ["ABC-101"], "files": ["src/app.py"], "sessions": [
+            {"worktree": "a", "seen_min": 2, "branch": "agent/abc-101-a", "tickets": ["ABC-101"],
+             "files": ["src/app.py"]}]}
 
     def test_a_brief_in_the_working_directory_is_looked_up_at_the_first_prompt(self, db, repo):
         """ollama-swarm and epic-squad workers get "Read ./SWARM_BRIEF.md ..." as
@@ -404,12 +604,60 @@ class TestWouldDeliver:
         (sid, _, records, detail), = delivered(db, "brief_file")
         activity = q(db, "SELECT id FROM record WHERE tool_use_id = 't1'")[0][0]
         assert sid == "w1" and records == sorted([session_record(db, "s1")[0], activity])
-        assert detail == {"tickets": ["ABC-101"], "files": ["src/app.py"]}
+        assert detail == {"tickets": ["ABC-101"], "files": ["src/app.py"], "sessions": [
+            {"worktree": "a", "seen_min": 1, "branch": "agent/abc-101-a", "tickets": ["ABC-101"],
+             "files": ["src/app.py"]}]}
         rid, info, _ = session_record(db, "w1")
         assert links(db, rid, "ticket") == ["ABC-101"] and json.loads(info)["ticket_from"] == "brief"
         for n in (1, 2):
             tool_ok(db, "w1", repo, T + 3 * MIN, "Read", {"file_path": str(repo / "SWARM_BRIEF.md")}, f"r{n}")
         assert len(delivered(db, "brief_file")) == 1
+
+    def test_a_quiet_holder_in_the_same_checkout_is_not_named(self, db, repo):
+        """D24 for the first prompt: the session before this one in the same
+        checkout held the same branch ticket."""
+        a = wt(repo, "a")
+        start(db, "s1", a, T)
+        edit(db, "s1", a, T + MIN, a / "src" / "app.py", "t1")
+        start(db, "s2", a, T + 13 * MIN)
+        fire(db, "UserPromptSubmit", "s2", a, T + 14 * MIN, prompt="Carry on with ABC-101 in src/app.py")
+        assert delivered(db, "first_prompt") == []
+
+    def test_a_ticket_holder_in_another_repo_is_named_with_its_repo_and_the_matched_ticket_only(self, db, repo, tmp_path):
+        """D25: the same ticket is the same work, so the holder is named, with
+        nothing else it holds."""
+        other = tmp_path / "other"
+        git("init", "-q", "-b", "abc-101-elsewhere", str(other))
+        start(db, "h", other, T)
+        start(db, "s2", wt(repo, "b"), T + MIN)
+        fire(db, "UserPromptSubmit", "s2", wt(repo, "b"), T + 2 * MIN, prompt="Continue ABC-101")
+        (_, _, _, detail), = delivered(db, "first_prompt")
+        assert detail == {"tickets": ["ABC-101"], "files": [], "sessions": [
+            {"worktree": "other", "seen_min": 2, "tickets": ["ABC-101"], "repo": "other",
+             "branch": "abc-101-elsewhere"}]}
+
+    def test_a_holder_whose_latest_edit_does_not_count_is_not_named_for_an_older_one(self, db, repo):
+        """Codex run 2: the file loop applied D24 while it looked for each
+        session's latest edit, so an older edit in another worktree counted when
+        the latest one, quiet in this checkout, did not."""
+        a, b = wt(repo, "a"), wt(repo, "b")
+        edit(db, "s1", b, T, b / "src" / "app.py", "t1")
+        edit(db, "s1", a, T + MIN, a / "src" / "app.py", "t2")
+        start(db, "s2", a, T + 10 * MIN)
+        fire(db, "UserPromptSubmit", "s2", a, T + 11 * MIN, prompt="Tidy src/app.py")
+        assert delivered(db, "session_start") == [] and delivered(db, "first_prompt") == []
+
+    def test_a_file_holder_in_another_repo_is_not_named(self, db, repo, tmp_path):
+        """D25: a session in another repo is named only for a ticket the prompt
+        names, even when the prompt gives the path of a file in that repo."""
+        other = tmp_path / "other"
+        git("init", "-q", "-b", "main", str(other))
+        (other / "lib.py").write_text("x = 1\n")
+        start(db, "h", other, T)
+        edit(db, "h", other, T + MIN, other / "lib.py", "t1")
+        start(db, "s2", wt(repo, "b"), T + 2 * MIN)
+        fire(db, "UserPromptSubmit", "s2", wt(repo, "b"), T + 3 * MIN, prompt=f"Compare with {other / 'lib.py'}")
+        assert delivered(db, "first_prompt") == []
 
     def test_a_brief_read_with_a_shell_command_is_still_looked_up(self, db, repo):
         """The lookup does not depend on how the worker reads its brief."""
@@ -438,6 +686,22 @@ class TestWouldDeliver:
         (_, _, records, detail), = delivered(db, "brief_file")
         assert detail["tickets"] == ["ABC-101"] and records == [session_record(db, "s1")[0]]
 
+    def test_a_worker_reading_its_own_brief_gets_no_same_file_notice(self, db, repo):
+        """Codex run 5: a lead writes a brief into each worktree, and a file key
+        leaves out the checkout, so a worker reading its own brief matched the
+        lead's write of another worker's brief. Briefs are separate on purpose."""
+        a, b = wt(repo, "a"), wt(repo, "b")
+        for w in (a, b):
+            (w / "SWARM_BRIEF.md").write_text("Change src/app.py only.\n")
+        edit(db, "s1", b, T, b / "src" / "app.py", "t0")
+        for n, w in enumerate((a, b), 1):
+            tool_ok(db, "lead", repo, T + n, "Write", {"file_path": str(w / "SWARM_BRIEF.md"), "content": "x"}, f"t{n}")
+        start(db, "w1", a, T + MIN)
+        fire(db, "UserPromptSubmit", "w1", a, T + MIN, prompt="Read ./SWARM_BRIEF.md in this directory and follow it.")
+        tool_ok(db, "w1", a, T + 2 * MIN, "Read", {"file_path": str(a / "SWARM_BRIEF.md")}, "t3")
+        assert delivered(db, "same_file") == []
+        assert [(d[0], d[3]["files"]) for d in delivered(db, "brief_file")] == [("w1", ["src/app.py"])]
+
     def test_whoever_wrote_a_brief_file_is_not_a_holder_of_it(self, db, repo):
         tool_ok(db, "lead", repo, T, "Write", {"file_path": str(repo / "EPIC_BRIEF.md"), "content": "x"}, "t1")
         (repo / "EPIC_BRIEF.md").write_text("Read README.md first.\n")
@@ -452,7 +716,7 @@ class TestWouldDeliver:
         edit(db, "s2", b, T + 2 * MIN, b / "src" / "app.py", "t2")
         edit(db, "s2", b, T + 3 * MIN, b / "src" / "app.py", "t3")
         edit(db, "s3", repo, T + 4 * MIN, repo / "src" / "app.py", "t4")
-        rows = delivered(db, "same_file_edit")
+        rows = delivered(db, "same_file")
         assert [(s, d["file"]) for s, _, _, d in rows] == [("s2", "src/app.py"), ("s3", "src/app.py"),
                                                           ("s3", "src/app.py")]
         first = q(db, "SELECT id FROM record WHERE tool_use_id = 't1'")[0][0]
@@ -468,28 +732,80 @@ class TestWouldDeliver:
             assert rules.file_location(str(a / name))[2:] == (os.path.realpath(a), "src/app.py"), name
         edit(db, "s1", a, T, a / "alias.py", "t1")
         edit(db, "s2", b, T + MIN, b / "src" / "app.py", "t2")
-        assert [(s, d["file"]) for s, _, _, d in delivered(db, "same_file_edit")] == [("s2", "src/app.py")]
+        assert [(s, d["file"]) for s, _, _, d in delivered(db, "same_file")] == [("s2", "src/app.py")]
         outside = repo.parent / "elsewhere.py"
         outside.write_text("y = 2\n")
         os.symlink(str(outside), a / "out.py")
         assert rules.file_location(str(a / "out.py")) is None
 
-    def test_an_old_edit_a_read_or_a_shell_command_is_not_a_same_file_edit(self, db, repo):
+    def test_an_old_edit_or_another_sessions_read_or_shell_command_gives_no_same_file_notice(self, db, repo):
         a, b = wt(repo, "a"), wt(repo, "b")
         edit(db, "s1", a, T, a / "src" / "app.py", "t1")
         tool_ok(db, "s1", a, T + 62 * MIN, "Read", {"file_path": str(a / "src" / "app.py")}, "t2")
         tool_ok(db, "s1", a, T + 62 * MIN, "Bash", {"command": "cat src/app.py"}, "t3")
         edit(db, "s2", b, T + 63 * MIN, b / "src" / "app.py", "t4")
-        assert delivered(db, "same_file_edit") == []
+        assert delivered(db, "same_file") == []
+
+    def test_the_same_file_notice_comes_at_the_first_read_and_not_again_at_the_edit(self, db, repo):
+        """D23: an agent reads a file before it edits it, so the notice is
+        logged at the first read or edit, whichever comes first."""
+        a, b = wt(repo, "a"), wt(repo, "b")
+        edit(db, "s1", a, T, a / "src" / "app.py", "t1")
+        tool_ok(db, "s2", b, T + 2 * MIN, "Read", {"file_path": str(b / "src" / "app.py")}, "t2")
+        edit(db, "s2", b, T + 3 * MIN, b / "src" / "app.py", "t3")
+        (sid, _, records, detail), = delivered(db, "same_file")
+        first = q(db, "SELECT id FROM record WHERE tool_use_id = 't1'")[0][0]
+        assert sid == "s2" and records == [first]
+        assert (detail["file"], detail["at"], detail["age_s"]) == ("src/app.py", "read", 120)
+
+    def test_a_finished_session_in_the_same_checkout_gives_no_same_file_notice(self, db, repo):
+        """D24, from the live log: six of nine notices were a follow-on session
+        editing what a quiet session had edited in the same checkout."""
+        a = wt(repo, "a")
+        edit(db, "s1", a, T, a / "src" / "app.py", "t1")
+        tool_ok(db, "s2", a, T + 13 * MIN, "Read", {"file_path": str(a / "src" / "app.py")}, "t2")
+        edit(db, "s2", a, T + 14 * MIN, a / "src" / "app.py", "t3")
+        assert delivered(db, "same_file") == []
+
+    def test_an_ended_session_in_the_same_checkout_gives_no_same_file_notice(self, db, repo):
+        a = wt(repo, "a")
+        edit(db, "s1", a, T, a / "src" / "app.py", "t1")
+        fire(db, "SessionEnd", "s1", a, T + MIN, reason="other")
+        edit(db, "s2", a, T + 2 * MIN, a / "src" / "app.py", "t2")
+        assert delivered(db, "same_file") == []
+
+    def test_two_sessions_at_work_in_one_checkout_get_the_same_file_notice(self, db, repo):
+        a = wt(repo, "a")
+        edit(db, "s1", a, T, a / "src" / "app.py", "t1")
+        edit(db, "s2", a, T + 4 * MIN, a / "src" / "app.py", "t2")
+        assert [(d[0], d[3]["at"]) for d in delivered(db, "same_file")] == [("s2", "edit")]
+
+    def test_an_edit_in_another_worktree_counts_after_that_session_went_quiet(self, db, repo):
+        a, b = wt(repo, "a"), wt(repo, "b")
+        edit(db, "s1", a, T, a / "src" / "app.py", "t1")
+        tool_ok(db, "s2", b, T + 30 * MIN, "Read", {"file_path": str(b / "src" / "app.py")}, "t2")
+        (_, _, _, detail), = delivered(db, "same_file")
+        assert detail["other"] == {"worktree": "a", "seen_min": 30, "branch": "agent/abc-101-a",
+                                   "tickets": ["ABC-101"], "files": ["src/app.py"]}
 
 
 class TestSafety:
     def test_the_hook_prints_nothing_and_exits_0(self, db, repo, monkeypatch, capsys):
-        payload = {"hook_event_name": "SessionStart", "session_id": "s1", "cwd": str(repo), "source": "startup"}
-        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
-        assert hook_entry.main(["--db", db]) == 0
+        """Nothing is delivered yet, even when each of the three lookups logs
+        a row. The entry point reads the real clock, so the setup does too."""
+        a, b = wt(repo, "a"), wt(repo, "b")
+        edit(db, "s1", a, time.time() - 2 * MIN, a / "src" / "app.py", "t1")
+        payloads = [
+            {"hook_event_name": "SessionStart", "session_id": "s2", "cwd": str(b), "source": "startup"},
+            {"hook_event_name": "UserPromptSubmit", "session_id": "s2", "cwd": str(b), "prompt": "Pick up ABC-101"},
+            {"hook_event_name": "PostToolUse", "session_id": "s2", "cwd": str(b), "tool_name": "Read",
+             "tool_input": {"file_path": str(b / "src" / "app.py")}, "tool_use_id": "t2", "tool_response": {}},
+        ]
+        for payload in payloads:
+            monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+            assert hook_entry.main(["--db", db]) == 0
         assert capsys.readouterr().out == ""
-        assert q(db, "SELECT count(*) FROM record WHERE kind = 'session'") == [(1,)]
+        assert [m for _, m, _, _ in delivered(db)] == ["session_start", "first_prompt", "same_file"]
 
     def test_the_hook_script_runs_isolated_and_silent(self, db, repo):
         script = os.path.join(os.path.dirname(os.path.dirname(__file__)), "src", "swarm_memory", "hook.py")
