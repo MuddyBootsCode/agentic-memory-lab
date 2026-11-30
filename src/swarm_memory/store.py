@@ -5,8 +5,9 @@ Three tables (MUD-850 "Data store"):
 * ``event``: append-only log. One ``observed`` row per hook call with the time
   the hook spent, one ``would_deliver`` row per notice Phase 3 would show,
   naming the records it would show, one ``delivered`` row per notice handed to
-  the model (its moment, records, key and text length, never the text), and
-  one ``hook_error`` row per exception.
+  the model (its moment, records, key and text length, and for a same-file
+  notice the names it showed; never the text), and one ``hook_error`` row per
+  exception.
 * ``record``: what was observed. ``session`` (one per session, ``ts_end`` is the
   last time a hook saw it), ``activity`` (a file tool call on a repo file) and
   ``failure`` (a failed tool call).
